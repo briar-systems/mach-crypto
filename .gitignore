@@ -4,3 +4,4 @@ test/*/out/
 *.swp
 *~
 .mach-seed/
+/dep/

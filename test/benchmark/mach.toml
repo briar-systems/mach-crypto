@@ -62,3 +62,4 @@ path = "../.."
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^10.5.0"
+pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
