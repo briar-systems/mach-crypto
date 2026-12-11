@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8: `mach = ">=7.17.0, <9"`.
+- The std dependency moves to 10.8.3, the first std release that admits mach 8.
+
 ## [0.30.1] - 2026-12-08
 
 ### Changed
