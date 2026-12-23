@@ -1,6 +1,6 @@
 [project]
 id = "crypto"
-version = "0.30.3"
+version = "0.31.0"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -145,4 +145,4 @@ simd = "scalarize"
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^11.0.0"
-pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
+pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
