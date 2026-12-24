@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-24
+
 ### Changed
 
 - AES-GCM on x86_64 is faster (#236). A processor with VAES and VPCLMULQDQ runs a new wide member, which seals a 16 KiB record in 2.8 microseconds where it took 10.8, and opens one in 2.7 where it took 9.7, on a Ryzen 7 5800X3D. AES-NI and PCLMULQDQ alone take 4.7 and 4.6 there. A 1200-byte record takes 0.34 microseconds to seal where it took 0.89.
