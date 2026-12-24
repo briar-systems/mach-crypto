@@ -23,16 +23,32 @@ $if (ROWS && $mach.build.arch == $mach.arch.x86_64) {
     use std.system.cpu;
     use isa: std.system.cpu.features;
 
-    # aes-ni: aesenc and aesenclast
+    # aes-ni: aesenc and aesenclast, with the pshufb that orders counter bytes
     pub fun aes() bool {
-        if (isa.SELECTED_AES) { ret true; }
-        ret cpu.features().aes;
+        if (isa.SELECTED_AES && isa.SELECTED_SSSE3) { ret true; }
+        val host: cpu.Features = cpu.features();
+        ret host.aes && host.ssse3;
     }
 
-    # pclmulqdq
+    # pclmulqdq, with the pshufb that orders block bytes
     pub fun carryless() bool {
-        if (isa.SELECTED_PCLMUL) { ret true; }
-        ret cpu.features().pclmul;
+        if (isa.SELECTED_PCLMUL && isa.SELECTED_SSSE3) { ret true; }
+        val host: cpu.Features = cpu.features();
+        ret host.pclmul && host.ssse3;
+    }
+
+    # the aes rounds on two blocks at once, in ymm registers
+    pub fun wide_aes() bool {
+        if (!aes()) { ret false; }
+        val host: cpu.Features = cpu.features();
+        ret host.avx2 && host.vaes;
+    }
+
+    # the carry-less multiply on two blocks at once, in ymm registers
+    pub fun wide_carryless() bool {
+        if (!carryless()) { ret false; }
+        val host: cpu.Features = cpu.features();
+        ret host.avx2 && host.vpclmulqdq;
     }
 }
 $or (ROWS && $mach.build.arch == $mach.arch.aarch64) {
@@ -50,6 +66,15 @@ $or (ROWS && $mach.build.arch == $mach.arch.aarch64) {
         if (isa.SELECTED_PMULL) { ret true; }
         ret cpu.features().pmull;
     }
+
+    # no wide member exists here
+    pub fun wide_aes() bool {
+        ret false;
+    }
+
+    pub fun wide_carryless() bool {
+        ret false;
+    }
 }
 $or {
     pub fun aes() bool {
@@ -57,6 +82,15 @@ $or {
     }
 
     pub fun carryless() bool {
+        ret false;
+    }
+
+    # no wide member exists here
+    pub fun wide_aes() bool {
+        ret false;
+    }
+
+    pub fun wide_carryless() bool {
         ret false;
     }
 }

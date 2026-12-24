@@ -1,0 +1,480 @@
+# counter-mode keystream: aes-ni on xmm and vaes on ymm, x86_64
+#
+# these kernels run on the round keys of crypto.internal.aes.hardware. each
+# makes its counter blocks in registers and encrypts eight registers at a
+# time, 8 blocks on xmm and 16 on ymm, for as many groups as it is asked for.
+#
+# each carries the extensions it uses and runs only on a processor that has
+# them, which the dispatcher checks before it records the member in a context.
+# the only branches are on the group count and the round count, which are
+# public. every kernel clears the vector registers before it returns.
+
+use crypto.internal.extensions;
+use std.types.bool.bool;
+use std.types.size.usize;
+
+# a stream's length is a multiple of this many blocks, one group of the widest
+# kernel
+pub val GROUP_BLOCKS: usize = 16;
+
+val XMM_BLOCKS: usize = 8;
+
+# whether this architecture has kernels, and so `fill`
+pub val PRESENT: bool = extensions.ROWS && $mach.build.arch == $mach.arch.x86_64;
+
+$if (PRESENT) {
+    # what a kernel loads beside its key and nonce
+    # ---
+    # reverse: the shuffle that reverses the bytes of a block, which puts the
+    #          big-endian counter in the low word
+    # pair:    0 and 1, the counters of a register's two blocks
+    # two:     the step of a register that holds two blocks
+    # one:     the step of a register that holds one
+    rec Constants {
+        reverse: [16]u8;
+        pair:    [8]u32;
+        two:     [8]u32;
+        one:     [4]u32;
+    }
+
+    val CONSTANTS: Constants = Constants{
+        reverse: [16]u8{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0},
+        pair:    [8]u32{0, 0, 0, 0, 1, 0, 0, 0},
+        two:     [8]u32{2, 0, 0, 0, 2, 0, 0, 0},
+        one:     [4]u32{1, 0, 0, 0}
+    };
+
+    # 8 blocks per group on xmm
+    #[constant_time("soft")]
+    #[extension("aes", "ssse3")]
+    fun groups_xmm(keys: *^u8, rounds: usize, start: *^u8, first: u32, constants: *Constants,
+        stream: *^u8, groups: usize) {
+        asm x86-64 {
+            mov rax, {keys}
+            mov rcx, {constants}
+            mov rsi, {start}
+            mov edi, {first}
+            mov rdx, {stream}
+            mov r8, {groups}
+            mov r9, {rounds}
+            mov r10, r9
+            shl r10, 4
+            add r10, rax
+            movdqu xmm10, [rcx]
+            movdqu xmm9, [rsi]
+            pshufb xmm9, xmm10
+            movd xmm11, edi
+            paddd xmm9, xmm11
+            movdqu xmm11, [rcx + 80]
+            # the store address stays the pointer that was given, which is what
+            # states that the stream is secret
+            mov r11, 0
+            1:
+            movdqa xmm0, xmm9
+            pshufb xmm0, xmm10
+            paddd xmm9, xmm11
+            movdqa xmm1, xmm9
+            pshufb xmm1, xmm10
+            paddd xmm9, xmm11
+            movdqa xmm2, xmm9
+            pshufb xmm2, xmm10
+            paddd xmm9, xmm11
+            movdqa xmm3, xmm9
+            pshufb xmm3, xmm10
+            paddd xmm9, xmm11
+            movdqa xmm4, xmm9
+            pshufb xmm4, xmm10
+            paddd xmm9, xmm11
+            movdqa xmm5, xmm9
+            pshufb xmm5, xmm10
+            paddd xmm9, xmm11
+            movdqa xmm6, xmm9
+            pshufb xmm6, xmm10
+            paddd xmm9, xmm11
+            movdqa xmm7, xmm9
+            pshufb xmm7, xmm10
+            paddd xmm9, xmm11
+            movdqu xmm8, [rax]
+            pxor xmm0, xmm8
+            pxor xmm1, xmm8
+            pxor xmm2, xmm8
+            pxor xmm3, xmm8
+            pxor xmm4, xmm8
+            pxor xmm5, xmm8
+            pxor xmm6, xmm8
+            pxor xmm7, xmm8
+            movdqu xmm8, [rax + 16]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 32]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 48]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 64]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 80]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 96]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 112]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 128]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 144]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            cmp r9, 10
+            je 2f
+            movdqu xmm8, [rax + 160]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 176]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 192]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            movdqu xmm8, [rax + 208]
+            aesenc xmm0, xmm8
+            aesenc xmm1, xmm8
+            aesenc xmm2, xmm8
+            aesenc xmm3, xmm8
+            aesenc xmm4, xmm8
+            aesenc xmm5, xmm8
+            aesenc xmm6, xmm8
+            aesenc xmm7, xmm8
+            2:
+            movdqu xmm8, [r10]
+            aesenclast xmm0, xmm8
+            aesenclast xmm1, xmm8
+            aesenclast xmm2, xmm8
+            aesenclast xmm3, xmm8
+            aesenclast xmm4, xmm8
+            aesenclast xmm5, xmm8
+            aesenclast xmm6, xmm8
+            aesenclast xmm7, xmm8
+            movdqu [rdx + r11], xmm0
+            movdqu [rdx + r11 + 16], xmm1
+            movdqu [rdx + r11 + 32], xmm2
+            movdqu [rdx + r11 + 48], xmm3
+            movdqu [rdx + r11 + 64], xmm4
+            movdqu [rdx + r11 + 80], xmm5
+            movdqu [rdx + r11 + 96], xmm6
+            movdqu [rdx + r11 + 112], xmm7
+            add r11, 128
+            sub r8, 1
+            jnz 1b
+            pxor xmm0, xmm0
+            pxor xmm1, xmm1
+            pxor xmm2, xmm2
+            pxor xmm3, xmm3
+            pxor xmm4, xmm4
+            pxor xmm5, xmm5
+            pxor xmm6, xmm6
+            pxor xmm7, xmm7
+            pxor xmm8, xmm8
+            pxor xmm9, xmm9
+            pxor xmm10, xmm10
+            pxor xmm11, xmm11
+        }
+    }
+
+    # 16 blocks per group on ymm
+    #[constant_time("soft")]
+    #[extension("avx2", "vaes")]
+    fun groups_ymm(keys: *^u8, rounds: usize, start: *^u8, first: u32, constants: *Constants,
+        stream: *^u8, groups: usize) {
+        asm x86-64 {
+            mov rax, {keys}
+            mov rcx, {constants}
+            mov rsi, {start}
+            mov edi, {first}
+            mov rdx, {stream}
+            mov r8, {groups}
+            mov r9, {rounds}
+            mov r10, r9
+            shl r10, 4
+            add r10, rax
+            vbroadcasti128 ymm10, [rcx]
+            vbroadcasti128 ymm9, [rsi]
+            vpshufb ymm9, ymm9, ymm10
+            vmovd xmm11, edi
+            vinserti128 ymm11, ymm11, xmm11, 1
+            vpaddd ymm9, ymm9, ymm11
+            vpaddd ymm9, ymm9, [rcx + 16]
+            vmovdqu ymm11, [rcx + 48]
+            # the store address stays the pointer that was given, which is what
+            # states that the stream is secret
+            mov r11, 0
+            1:
+            vpshufb ymm0, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vpshufb ymm1, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vpshufb ymm2, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vpshufb ymm3, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vpshufb ymm4, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vpshufb ymm5, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vpshufb ymm6, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vpshufb ymm7, ymm9, ymm10
+            vpaddd ymm9, ymm9, ymm11
+            vbroadcasti128 ymm8, [rax]
+            vpxor ymm0, ymm0, ymm8
+            vpxor ymm1, ymm1, ymm8
+            vpxor ymm2, ymm2, ymm8
+            vpxor ymm3, ymm3, ymm8
+            vpxor ymm4, ymm4, ymm8
+            vpxor ymm5, ymm5, ymm8
+            vpxor ymm6, ymm6, ymm8
+            vpxor ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 16]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 32]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 48]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 64]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 80]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 96]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 112]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 128]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 144]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            cmp r9, 10
+            je 2f
+            vbroadcasti128 ymm8, [rax + 160]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 176]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 192]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            vbroadcasti128 ymm8, [rax + 208]
+            vaesenc ymm0, ymm0, ymm8
+            vaesenc ymm1, ymm1, ymm8
+            vaesenc ymm2, ymm2, ymm8
+            vaesenc ymm3, ymm3, ymm8
+            vaesenc ymm4, ymm4, ymm8
+            vaesenc ymm5, ymm5, ymm8
+            vaesenc ymm6, ymm6, ymm8
+            vaesenc ymm7, ymm7, ymm8
+            2:
+            vbroadcasti128 ymm8, [r10]
+            vaesenclast ymm0, ymm0, ymm8
+            vaesenclast ymm1, ymm1, ymm8
+            vaesenclast ymm2, ymm2, ymm8
+            vaesenclast ymm3, ymm3, ymm8
+            vaesenclast ymm4, ymm4, ymm8
+            vaesenclast ymm5, ymm5, ymm8
+            vaesenclast ymm6, ymm6, ymm8
+            vaesenclast ymm7, ymm7, ymm8
+            vmovdqu [rdx + r11], ymm0
+            vmovdqu [rdx + r11 + 32], ymm1
+            vmovdqu [rdx + r11 + 64], ymm2
+            vmovdqu [rdx + r11 + 96], ymm3
+            vmovdqu [rdx + r11 + 128], ymm4
+            vmovdqu [rdx + r11 + 160], ymm5
+            vmovdqu [rdx + r11 + 192], ymm6
+            vmovdqu [rdx + r11 + 224], ymm7
+            add r11, 256
+            sub r8, 1
+            jnz 1b
+            vzeroall
+        }
+    }
+
+    # keystream for consecutive counters
+    #
+    # the kernels make whole groups, so up to a group past `blocks` is written.
+    # ---
+    # keys:   round keys in byte order
+    # rounds: 10 or 14
+    # start:  the counter block of counter 0
+    # first:  counter of the first block
+    # stream: room for `blocks` rounded up to GROUP_BLOCKS
+    # blocks: how many blocks are wanted, at least one
+    # wide:   run the ymm kernel
+    #[constant_time("soft")]
+    pub fun fill(keys: *^u8, rounds: usize, start: *^u8, first: u32, stream: *^u8,
+        blocks: usize, wide: bool) {
+        if (wide) {
+            groups_ymm(keys, rounds, start, first, ?CONSTANTS, stream,
+                (blocks + GROUP_BLOCKS - 1) / GROUP_BLOCKS);
+            ret;
+        }
+        groups_xmm(keys, rounds, start, first, ?CONSTANTS, stream,
+            (blocks + XMM_BLOCKS - 1) / XMM_BLOCKS);
+    }
+}

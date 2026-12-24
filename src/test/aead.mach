@@ -4,6 +4,9 @@ use crypto.aead.aes_gcm;
 use crypto.aead.chacha20_poly1305;
 use crypto.contracts;
 use crypto.hash.sha256;
+use crypto.internal.aes.hardware;
+use crypto.internal.aes.software;
+use carryless: crypto.internal.ghash.hardware;
 use std.runtime;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -460,12 +463,12 @@ test aes_gcm__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it {
     val rounds:       *^u8 = ?context.cipher.schedule.hardware.round_keys[0];
     val hash:         *^u8 = (?context.hash.member.software.h[0]):~*^u8;
     val powers:       *^u8 = (?context.hash.member.hardware.powers[0]):~*^u8;
-    val cipher_keyed: bool = !secret_filled(planes, 0, 960) || !secret_filled(rounds, 0, 240);
-    val hash_keyed:   bool = !secret_filled(hash, 0, 16) || !secret_filled(powers, 0, 64);
+    val cipher_keyed: bool = !secret_filled(planes, 0, $size_of(software.Schedule)) || !secret_filled(rounds, 0, $size_of(hardware.Schedule));
+    val hash_keyed:   bool = !secret_filled(hash, 0, 16) || !secret_filled(powers, 0, $size_of(carryless.Key));
     if (!cipher_keyed || !hash_keyed)           { ret 19; }
     if (aes_gcm.dnit(?context) != contracts.OK) { ret 20; }
-    if (!secret_filled(planes, 0, 960) || !secret_filled(rounds, 0, 240) ||
-        !secret_filled(hash, 0, 16) || !secret_filled(powers, 0, 64)) { ret 24; }
+    if (!secret_filled(planes, 0, $size_of(software.Schedule)) || !secret_filled(rounds, 0, $size_of(hardware.Schedule)) ||
+        !secret_filled(hash, 0, 16) || !secret_filled(powers, 0, $size_of(carryless.Key))) { ret 24; }
     if (aes_gcm.dnit(?context) != contracts.OK) { ret 25; }
     result = aes_gcm.open_with(?context, nonce12, no_aad, input, plain);
     if (result.error != contracts.INVALID_STATE || !secret_filled(?opened[0], 0x3C, 16)) { ret 21; }

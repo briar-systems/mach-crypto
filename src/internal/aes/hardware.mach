@@ -2,7 +2,8 @@
 #
 # this is the hardware member behind crypto.internal.aes. the schedule is the
 # fips 197 round keys in byte order, which both instruction sets read as they
-# stand, expanded once by the portable key expansion the software member runs.
+# stand, expanded once by the key expansion of the software member with the
+# s-box of a hardware round.
 #
 # the kernels are outliers: each carries `#[extensions(aes)]` and runs only on
 # a processor that has it. the dispatcher records this member in a context
@@ -46,7 +47,7 @@ pub fun wipe(schedule: *Schedule) {
 # round count
 #[constant_time("soft")]
 pub fun expand(schedule: *Schedule, key: contracts.SecretBytes) usize {
-    ret software.expand_round_keys(key, ?schedule.round_keys[0]);
+    ret software.expand_round_keys(key, ?schedule.round_keys[0], substitute_word);
 }
 
 # the s-box on one key-schedule word, through one hardware round
