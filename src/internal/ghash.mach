@@ -20,8 +20,9 @@
 # member held it.
 #
 # software is the portable member and runs everywhere. hardware is pclmulqdq
-# on x86_64 and pmull on aarch64, available where crypto.internal.extensions
-# says the host has them, and `preferred` picks it there.
+# on x86_64 and pmull on aarch64, and wide is the same member on x86_64 with two
+# blocks to a register. each is available where crypto.internal.extensions says
+# the host has its instructions, and `preferred` picks the fastest.
 
 use crypto.contracts;
 use crypto.internal.ghash.hardware;
@@ -39,6 +40,7 @@ pub def Backend: u8;
 pub val NONE:     Backend = 0;
 pub val SOFTWARE: Backend = 1;
 pub val HARDWARE: Backend = 2;
+pub val WIDE:     Backend = 3;
 
 # the key of whichever member the hash runs
 pub uni Keys {
@@ -60,12 +62,14 @@ pub rec State {
 pub fun available(backend: Backend) bool {
     if (backend == SOFTWARE) { ret true; }
     if (backend == HARDWARE) { ret hardware.available(); }
+    if (backend == WIDE)     { ret hardware.wide_available(); }
     ret false;
 }
 
 # the fastest backend this host can run
 pub fun preferred() Backend {
-    if (hardware.available()) { ret HARDWARE; }
+    if (hardware.wide_available()) { ret WIDE; }
+    if (hardware.available())      { ret HARDWARE; }
     ret SOFTWARE;
 }
 
@@ -81,8 +85,8 @@ pub fun dnit(key: *Key) {
 pub fun init(key: *Key, subkey: *^u8, backend: Backend) contracts.Error {
     dnit(key);
     if (!available(backend)) { ret contracts.UNSUPPORTED; }
-    if (backend == HARDWARE) { hardware.expand(?key.member.hardware, subkey); }
-    or                       { software.expand(?key.member.software, subkey); }
+    if (backend == SOFTWARE) { software.expand(?key.member.software, subkey); }
+    or                       { hardware.expand(?key.member.hardware, subkey); }
     key.backend = backend;
     ret contracts.OK;
 }
@@ -95,11 +99,12 @@ pub fun start(state: *State) {
 
 #[constant_time("soft")]
 fun absorb(key: *Key, state: *State, data: *u8, blocks: usize) {
-    if (key.backend == HARDWARE) {
-        hardware.absorb(?key.member.hardware, ?state.accumulator[0], data, blocks);
+    if (key.backend == SOFTWARE) {
+        software.absorb(?key.member.software, ?state.accumulator[0], data, blocks);
         ret;
     }
-    software.absorb(?key.member.software, ?state.accumulator[0], data, blocks);
+    hardware.absorb(?key.member.hardware, ?state.accumulator[0], data, blocks,
+        key.backend == WIDE);
 }
 
 # hash public bytes, zero-padding a final partial block
@@ -171,23 +176,17 @@ fun hash_record(key: *Key, data: *u8, len: usize, split: usize, output: *^u8) {
     finish(?state, output);
 }
 
-test ghash__hardware_and_software_members_agree_over_random_keys_splits_and_block_boundaries {
-    if (!available(HARDWARE)) {
-        # a member the host lacks is refused and leaves the key empty
-        var subkey: [16]^u8;
-        var key:    Key;
-        if (init(?key, ?subkey[0], HARDWARE) != contracts.UNSUPPORTED) { ret 1; }
-        if (key.backend != NONE)                                       { ret 2; }
-        ret 0;
-    }
-    # empty, partial and whole blocks around the four-block aggregate, and a long record
-    val lengths:  [13]usize = [13]usize{0, 1, 2, 15, 16, 17, 48, 63, 64, 65, 80, 81, 512};
+# 0 when the member and the software one agree over random keys and splits
+#[testing]
+fun check_member(backend: Backend) i32 {
+    # empty, partial and whole blocks around the aggregates of 4, 8 and 16 blocks, and a long record
+    val lengths:  [17]usize = [17]usize{0, 1, 2, 15, 16, 17, 48, 63, 64, 65, 80, 81, 128, 255, 256, 257, 512};
     var state:    u64       = 128;
     var data:     [512]u8;
     var hardware: Key;
     var software: Key;
     var index:    usize     = 0;
-    for (index < 13) {
+    for (index < 17) {
         val len:    usize = lengths[index];
         var subkey: [16]^u8;
         var i:      usize = 0;
@@ -211,7 +210,7 @@ test ghash__hardware_and_software_members_agree_over_random_keys_splits_and_bloc
         }
         var split: usize = 0;
         if (len != 0)                                              { split = (next_random(?state) % (len::u64 + 1))::usize; }
-        if (init(?hardware, ?subkey[0], HARDWARE) != contracts.OK) { ret 3; }
+        if (init(?hardware, ?subkey[0], backend) != contracts.OK)  { ret 3; }
         if (init(?software, ?subkey[0], SOFTWARE) != contracts.OK) { ret 4; }
         var left:  [16]^u8;
         var right: [16]^u8;
@@ -225,6 +224,26 @@ test ghash__hardware_and_software_members_agree_over_random_keys_splits_and_bloc
         dnit(?hardware);
         dnit(?software);
         index = index + 1;
+    }
+    ret 0;
+}
+
+test ghash__hardware_and_software_members_agree_over_random_keys_splits_and_block_boundaries {
+    val members: [2]Backend = [2]Backend{HARDWARE, WIDE};
+    var member:  usize      = 0;
+    for (member < 2) {
+        if (available(members[member])) {
+            val failed: i32 = check_member(members[member]);
+            if (failed != 0) { ret failed + member::i32 * 10; }
+        }
+        or {
+            # a member the host lacks is refused and leaves the key empty
+            var subkey: [16]^u8;
+            var key:    Key;
+            if (init(?key, ?subkey[0], members[member]) != contracts.UNSUPPORTED) { ret 1; }
+            if (key.backend != NONE)                                              { ret 2; }
+        }
+        member = member + 1;
     }
     ret 0;
 }

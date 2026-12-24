@@ -285,13 +285,14 @@ AES and GHASH each run behind an internal backend seam (`crypto.internal.aes`
 and `crypto.internal.ghash`). A context records the member chosen when its key
 is installed, and every later call runs that member. The bitsliced software
 member is portable and constant time. The hardware members are AES-NI and
-PCLMULQDQ on x86_64 and the ARMv8 AES rounds and PMULL on aarch64. `init`
-picks them where the processor has the extensions, which `std.system.cpu`
-reports (or the build target selects, in which case nothing is probed), and
-the AES and GHASH members are chosen independently. The hardware kernels are
-fixed instruction streams with no branch or secret address, checked by
-`#[constant_time("soft")]`, and GHASH reduces with shifts in the bit-reflected form of
-Intel's carry-less multiply white paper.
+PCLMULQDQ on x86_64 and the ARMv8 AES rounds and PMULL on aarch64. On x86_64 a
+wide member runs the same instructions on two blocks to a register, with VAES
+and VPCLMULQDQ. `init` picks the fastest the processor has, which
+`std.system.cpu` reports, and the AES and GHASH members are chosen
+independently. No address in a kernel depends on a secret and its branches are
+on public lengths alone, checked by `#[constant_time("soft")]`. GHASH reduces
+several blocks at once, in the bit-reflected form of Intel's carry-less multiply
+white paper.
 
 ## AES block cipher
 

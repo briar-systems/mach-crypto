@@ -2,6 +2,8 @@
 
 use crypto.cipher.aes;
 use crypto.contracts;
+use crypto.internal.aes.hardware;
+use crypto.internal.aes.software;
 use std.runtime;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -137,9 +139,9 @@ test aes__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it {
     # the active member holds the key, and dnit clears every member
     val planes: *^u8 = (?context.cipher.schedule.software.round_planes[0]):~*^u8;
     val rounds: *^u8 = ?context.cipher.schedule.hardware.round_keys[0];
-    if (secret_filled(planes, 0, 960) && secret_filled(rounds, 0, 240)) { ret 23; }
-    if (aes.dnit(?context) != contracts.OK)                             { ret 17; }
-    if (!secret_filled(planes, 0, 960) || !secret_filled(rounds, 0, 240) ||
+    if (secret_filled(planes, 0, $size_of(software.Schedule)) && secret_filled(rounds, 0, $size_of(hardware.Schedule))) { ret 23; }
+    if (aes.dnit(?context) != contracts.OK)                                                                             { ret 17; }
+    if (!secret_filled(planes, 0, $size_of(software.Schedule)) || !secret_filled(rounds, 0, $size_of(hardware.Schedule)) ||
         context.cipher.active) { ret 24; }
     if (aes.dnit(?context) != contracts.OK)                                    { ret 18; }
     if (aes.encrypt_block(?context, input, buffer) != contracts.INVALID_STATE) { ret 19; }

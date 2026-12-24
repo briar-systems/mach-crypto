@@ -60,7 +60,7 @@ when the algorithm's secret products go through `crypto.internal.word`
 (`word.multiply` and `word.multiply_wide`, the processor's multiply where
 `$mach.build.ct_mul` admits it as constant time and the bit-serial masked sum
 elsewhere) and `none` when the algorithm performs no secret multiply. GHASH
-in AES-GCM is bit-serial and does not use `word`. `assurance/projects.tsv` is
+in AES-GCM multiplies carry-less and does not use `word`. `assurance/projects.tsv` is
 the complete build matrix. These files are release policy, not advisory
 documentation.
 
@@ -131,3 +131,14 @@ OpenSSL-generated 2048 and 3072-bit keys signed in 13.5 and 42 milliseconds and
 verified in 0.32 and 0.66 milliseconds. Signing runs the private exponent
 through a masked-scan windowed exponentiation, so its cost is the constant-time
 cost of the full exponent width, not a fast path.
+
+On 2026-12-24, with Mach 8.24.5 on the same machine, one AES-128-GCM record under
+a context took, in nanoseconds:
+
+| record | seal, wide | open, wide | seal, hardware | open, hardware |
+| --- | ---: | ---: | ---: | ---: |
+| 64 bytes | 130 | 127 | 134 | 129 |
+| 1200 bytes | 342 | 314 | 469 | 441 |
+| 16 KiB | 2,753 | 2,701 | 4,694 | 4,640 |
+
+Expanding a key for one AES block took 0.73 microseconds.

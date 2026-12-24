@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- AES-GCM on x86_64 is faster (#236). A processor with VAES and VPCLMULQDQ runs a new wide member, which seals a 16 KiB record in 2.8 microseconds where it took 10.8, and opens one in 2.7 where it took 9.7, on a Ryzen 7 5800X3D. AES-NI and PCLMULQDQ alone take 4.7 and 4.6 there. A 1200-byte record takes 0.34 microseconds to seal where it took 0.89.
+- An AES-GCM context takes 528 bytes on x86_64 where it took 1056, and an AES block context 264 where it took 984 (#236). The portable schedule is as small as the round keys, and every context reserves it. The portable cipher takes 2 to 3 percent longer.
+- AES key expansion uses the processor's AES instructions where it has them, which halves its time (#236).
+- The std dependency moves to `^11.6.0`, which reports the two extensions.
+
 ## [0.31.0] - 2026-12-22
 
 ### Changed

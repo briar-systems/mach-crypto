@@ -13,18 +13,24 @@
 # - `expand` writes only its own schedule and wipes its temporaries
 # - `encrypt_blocks` takes 1..PARALLEL_BLOCKS blocks, may run in place, and is
 #   constant time: no branch or address depends on key or data
+# - `keystream` is the counter mode of aes-gcm over the same schedule. it makes
+#   the counter blocks itself, so a member can keep them in registers
 # - `wipe` zeroizes the whole schedule
 # `dnit` wipes every member's schedule, which covers the whole storage
 # whichever member held it.
 #
 # software is the portable member and runs everywhere. hardware is aes-ni on
 # x86_64 and the armv8 aes rounds on aarch64, available where
-# crypto.internal.extensions says the host has them. `preferred` picks it
-# there, so a context chooses once, at init, and keeps that choice.
+# crypto.internal.extensions says the host has them. wide is the hardware
+# member on x86_64 with its keystream made two blocks to a register.
+# `preferred` picks the fastest, so a context chooses once, at init, and keeps
+# that choice.
 
 use crypto.contracts;
 use crypto.internal.aes.hardware;
+use stream_kernels: crypto.internal.aes.keystream;
 use crypto.internal.aes.software;
+use crypto.internal.extensions;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -35,11 +41,15 @@ pub val AES128_KEY_SIZE: usize = 16;
 pub val AES256_KEY_SIZE: usize = 32;
 pub val PARALLEL_BLOCKS: usize = hardware.PARALLEL_BLOCKS;
 
+# the most keystream blocks one call makes, whole groups of the widest member
+pub val STREAM_BLOCKS: usize = 32;
+
 pub def Backend: u8;
 
 pub val NONE:     Backend = 0;
 pub val SOFTWARE: Backend = 1;
 pub val HARDWARE: Backend = 2;
+pub val WIDE:     Backend = 3;
 
 # the schedule of whichever member the context runs
 pub uni Schedules {
@@ -58,12 +68,14 @@ pub rec Context {
 pub fun available(backend: Backend) bool {
     if (backend == SOFTWARE) { ret true; }
     if (backend == HARDWARE) { ret hardware.available(); }
+    if (backend == WIDE)     { ret extensions.wide_aes(); }
     ret false;
 }
 
 # the fastest backend this host can run
 pub fun preferred() Backend {
-    if (hardware.available()) { ret HARDWARE; }
+    if (extensions.wide_aes()) { ret WIDE; }
+    if (hardware.available())  { ret HARDWARE; }
     ret SOFTWARE;
 }
 
@@ -88,8 +100,8 @@ pub fun init_backend(context: *Context, key: contracts.SecretBytes,
     }
     if (key.data == nil)     { ret contracts.INVALID_INPUT; }
     if (!available(backend)) { ret contracts.UNSUPPORTED; }
-    if (backend == HARDWARE) { context.rounds = hardware.expand(?context.schedule.hardware, key); }
-    or                       { context.rounds = software.expand(?context.schedule.software, key); }
+    if (backend == SOFTWARE) { context.rounds = software.expand(?context.schedule.software, key); }
+    or                       { context.rounds = hardware.expand(?context.schedule.hardware, key); }
     context.backend = backend;
     context.active  = true;
     ret contracts.OK;
@@ -105,7 +117,7 @@ pub fun init(context: *Context, key: contracts.SecretBytes) contracts.Error {
 # input and output may be the same storage.
 #[constant_time("soft")]
 pub fun encrypt_blocks(context: *Context, input: *^u8, output: *^u8, count: usize) {
-    if (context.backend == HARDWARE) {
+    if (context.backend != SOFTWARE) {
         hardware.encrypt_blocks(?context.schedule.hardware, context.rounds, input, output, count);
         ret;
     }
@@ -123,6 +135,51 @@ pub fun encrypt_blocks(context: *Context, input: *^u8, output: *^u8, count: usiz
 #[constant_time("soft")]
 pub fun encrypt(context: *Context, input: *^u8, output: *^u8) {
     encrypt_blocks(context, input, output, 1);
+}
+
+# the keystream of aes-gcm for `blocks` consecutive counters from `first`
+#
+# more than `blocks` may be written, up to the end of `stream`.
+# ---
+# context: active context
+# start:   the counter block of counter 0, a 12-byte nonce and a zero word
+# first:   counter of the first block
+# stream:  STREAM_BLOCKS blocks of storage
+# blocks:  how many are wanted, between one and STREAM_BLOCKS
+#[constant_time("soft")]
+pub fun keystream(context: *Context, start: *^u8, first: u32, stream: *^u8, blocks: usize) {
+    $if (stream_kernels.PRESENT) {
+        if (context.backend != SOFTWARE) {
+            stream_kernels.fill(?context.schedule.hardware.round_keys[0], context.rounds, start,
+                first, stream, blocks, context.backend == WIDE);
+            ret;
+        }
+    }
+
+    # the counter blocks are laid out in the stream and encrypted in place
+    var block: usize = 0;
+    for (block < blocks) {
+        val counter: u32   = first + block::u32;
+        val out:     *^u8  = ?stream[block * BLOCK_SIZE];
+        var i:       usize = 0;
+        for (i < 12) {
+            out[i] = start[i];
+            i      = i + 1;
+        }
+        for (i < BLOCK_SIZE) {
+            out[i] = (counter >> ((15 - i) * 8)::u32)::u8;
+            i      = i + 1;
+        }
+        block = block + 1;
+    }
+    var done: usize = 0;
+    for (done < blocks) {
+        var take: usize = blocks - done;
+        if (take > PARALLEL_BLOCKS) { take = PARALLEL_BLOCKS; }
+        val at: *^u8 = ?stream[done * BLOCK_SIZE];
+        encrypt_blocks(context, at, at, take);
+        done = done + take;
+    }
 }
 
 # fips 197 appendix c.1 and c.3, and nist sp 800-38a f.1.1 and f.1.5
@@ -292,6 +349,10 @@ fun check_member(backend: Backend) i32 {
 
 test aes__fips_197_and_sp_800_38a_blocks_on_every_member_this_host_runs {
     if (check_member(SOFTWARE) != 0) { ret 1; }
+    if (available(WIDE)) {
+        val failed: i32 = check_member(WIDE);
+        if (failed != 0) { ret 20 + failed; }
+    }
     if (available(HARDWARE)) {
         val failed: i32 = check_member(HARDWARE);
         if (failed != 0) { ret 10 + failed; }

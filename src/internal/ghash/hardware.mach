@@ -14,34 +14,35 @@
 #   with x^127 + x^6 + x + 1 when a bit leaves), so the 256-bit product of a
 #   block with it needs no shift (the white paper's section on shifting h)
 # - the 256-bit product is reduced modulo x^128 + x^7 + x^2 + x + 1 in two
-#   phases of shifts by 57, 62 and 63 bits and by 1, 2 and 7, one per low
-#   64-bit word (the white paper's algorithm 5 reduction)
-# - four blocks share one reduction against h^4, h^3, h^2 and h (the white
-#   paper's aggregated reduction), so the key keeps those four powers
+#   phases, one per low 64-bit word: by two multiplies with the reflected
+#   modulus on x86_64 (Gueron, "AES-GCM-SIV implementations", 2016), and by
+#   shifts of 57, 62 and 63 bits and of 1, 2 and 7 on aarch64 (the white
+#   paper's algorithm 5 reduction)
+# - several blocks share one reduction against as many powers of h (the white
+#   paper's aggregated reduction), so the key keeps those powers. a cross
+#   product is one multiply of the summed words on x86_64 (Karatsuba)
 #
-# the kernels are outliers: each carries `#[extensions(pclmul)]` or
-# `#[extensions(pmull)]` and runs only on a processor that has it, which the
-# dispatcher checks before it records this member in a key. the multiplies
-# are data-independent (Intel and Arm list pclmulqdq, pmull and pmull2 among
-# the instructions whose timing does not depend on their operands), and every
-# kernel is a fixed instruction stream with no branch and no secret address.
-# the reduction is shifts and xors of secret words. the kernels clear the
-# vector registers they used before returning.
+# x86_64 has an xmm and a ymm kernel over one key. the kernels are outliers:
+# each carries the extensions it uses and runs only on a processor that has
+# them, which the dispatcher checks before it records the member in a key. the
+# multiplies are data-independent (Intel and Arm list pclmulqdq, pmull and
+# pmull2 among the instructions whose timing does not depend on their
+# operands), no address depends on a secret, and the only branches are on the
+# number of blocks, which is public. the kernels clear the vector registers
+# they used before returning.
 
 use crypto.contracts;
 use crypto.internal.extensions;
 use std.crypto.ct;
 use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.size.usize;
 
 pub val BLOCK_SIZE: usize = 16;
 
-# blocks sharing one reduction
-val AGGREGATE: usize = 4;
-
-# h^4, h^3, h^2 and h, each times x^-1, as the low and then the high word
+# h^AGGREGATE down to h, each times x^-1, as the low and then the high word
 pub rec Key {
-    powers: [8]^u64;
+    powers: [AGGREGATE * 2]^u64;
 }
 
 # whether this host can run the member
@@ -49,28 +50,14 @@ pub fun available() bool {
     ret extensions.carryless();
 }
 
-#[constant_time("soft")]
-pub fun wipe(key: *Key) {
-    ct.zeroize((?key.powers[0]):~*^u8, 64);
+# whether it can run it two blocks to a register
+pub fun wide_available() bool {
+    ret extensions.wide_carryless();
 }
 
-# reduce a 256-bit product, three 128-bit partial sums of low, middle and
-# high products as low and high words, into the canonical accumulator
 #[constant_time("soft")]
-fun reduce(product: *^u64, accumulator: *^u64) {
-    val z0: ^u64 = product[0];
-    var z1: ^u64 = product[1] ^ product[2];
-    var z2: ^u64 = product[4] ^ product[3];
-    var z3: ^u64 = product[5];
-    z1             = z1 ^ (z0 << 57) ^ (z0 << 62) ^ (z0 << 63);
-    z2             = z2 ^ z0 ^ (z0 >> 1) ^ (z0 >> 2) ^ (z0 >> 7);
-    z2             = z2 ^ (z1 << 57) ^ (z1 << 62) ^ (z1 << 63);
-    z3             = z3 ^ z1 ^ (z1 >> 1) ^ (z1 >> 2) ^ (z1 >> 7);
-    accumulator[0] = z3;
-    accumulator[1] = z2;
-    z1             = 0;
-    z2             = 0;
-    z3             = 0;
+pub fun wipe(key: *Key) {
+    ct.zeroize((?key.powers[0]):~*^u8, AGGREGATE * 16);
 }
 
 #[constant_time("soft")]
@@ -85,162 +72,220 @@ fun read_secret_u64_be(input: *^u8, offset: usize) ^u64 {
 }
 
 $if (extensions.ROWS && $mach.build.arch == $mach.arch.x86_64) {
-    # 1 block against h^1..h^1, the accumulator folded into the first
+    # blocks per reduction, and so the powers a key keeps: 16 on ymm, and the
+    # last 8 of them on xmm
+    val AGGREGATE:  usize = 16;
+    val XMM_BLOCKS: usize = 8;
+
+    # what a kernel loads beside the key
+    # ---
+    # reverse: the shuffle that reverses the bytes of a block
+    # fold:    x^127 + x^126 + x^121, the high word of the reflected modulus
+    rec Constants {
+        reverse: [16]u8;
+        fold:    [2]u64;
+    }
+
+    val CONSTANTS: Constants = Constants{
+        reverse: [16]u8{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0},
+        fold:    [2]u64{0xC200000000000000, 0}
+    };
+
+    # absorb `blocks` blocks on xmm, `first` of them in the first group and
+    # XMM_BLOCKS in each later one
     #[constant_time("soft")]
-    #[extension("pclmul")]
-    fun multiply1(accumulator: *^u64, data: *u8, staged: *u64, powers: *^u64, product: *^u64) {
+    #[extension("pclmul", "ssse3")]
+    fun absorb_xmm(accumulator: *^u64, data: *u8, powers: *^u64, constants: *Constants,
+        first: usize, blocks: usize) {
         asm x86-64 {
             mov rax, {data}
             mov rcx, {powers}
             mov rdx, {accumulator}
-            mov rsi, {product}
-            mov rdi, {staged}
-            mov r8, [rax]
-            bswap r8
-            mov r9, [rax + 8]
-            bswap r9
-            mov [rdi], r9
-            mov [rdi + 8], r8
-            movdqu xmm0, [rdi]
-            movdqu xmm1, [rdx]
-            pshufd xmm1, xmm1, 0x4E
-            pxor xmm0, xmm1
-            movdqu xmm1, [rcx]
-            movdqa xmm2, xmm0
-            pclmulqdq xmm2, xmm1, 0x00
-            movdqa xmm3, xmm0
-            pclmulqdq xmm3, xmm1, 0x11
-            movdqa xmm4, xmm0
-            pclmulqdq xmm4, xmm1, 0x10
-            pclmulqdq xmm0, xmm1, 0x01
-            pxor xmm4, xmm0
-            movdqu [rsi], xmm2
-            movdqu [rsi + 16], xmm4
-            movdqu [rsi + 32], xmm3
+            mov rsi, {constants}
+            mov r8, {blocks}
+            mov r9, {first}
+            add rcx, 256
+            movdqu xmm14, [rsi]
+            movdqu xmm13, [rsi + 16]
+            movdqu xmm15, [rdx]
+            pshufd xmm15, xmm15, 0x4E
+            1:
+            mov r11, r9
+            shl r11, 4
+            mov r10, rcx
+            sub r10, r11
+            sub r8, r9
             pxor xmm0, xmm0
             pxor xmm1, xmm1
             pxor xmm2, xmm2
-            pxor xmm3, xmm3
-            pxor xmm4, xmm4
-        }
-    }
-
-    # 4 blocks against h^4..h^1, the accumulator folded into the first
-    #[constant_time("soft")]
-    #[extension("pclmul")]
-    fun multiply4(accumulator: *^u64, data: *u8, staged: *u64, powers: *^u64, product: *^u64) {
-        asm x86-64 {
-            mov rax, {data}
-            mov rcx, {powers}
-            mov rdx, {accumulator}
-            mov rsi, {product}
-            mov rdi, {staged}
-            mov r8, [rax]
-            bswap r8
-            mov r9, [rax + 8]
-            bswap r9
-            mov [rdi], r9
-            mov [rdi + 8], r8
-            mov r8, [rax + 16]
-            bswap r8
-            mov r9, [rax + 24]
-            bswap r9
-            mov [rdi + 16], r9
-            mov [rdi + 24], r8
-            mov r8, [rax + 32]
-            bswap r8
-            mov r9, [rax + 40]
-            bswap r9
-            mov [rdi + 32], r9
-            mov [rdi + 40], r8
-            mov r8, [rax + 48]
-            bswap r8
-            mov r9, [rax + 56]
-            bswap r9
-            mov [rdi + 48], r9
-            mov [rdi + 56], r8
-            movdqu xmm0, [rdi]
-            movdqu xmm1, [rdx]
-            pshufd xmm1, xmm1, 0x4E
+            2:
+            movdqu xmm3, [rax]
+            pshufb xmm3, xmm14
+            pxor xmm3, xmm15
+            pxor xmm15, xmm15
+            movdqu xmm4, [r10]
+            movdqa xmm5, xmm3
+            pclmulqdq xmm5, xmm4, 0x00
+            pxor xmm0, xmm5
+            movdqa xmm5, xmm3
+            pclmulqdq xmm5, xmm4, 0x11
+            pxor xmm1, xmm5
+            pshufd xmm5, xmm3, 0x4E
+            pxor xmm5, xmm3
+            pshufd xmm6, xmm4, 0x4E
+            pxor xmm6, xmm4
+            pclmulqdq xmm5, xmm6, 0x00
+            pxor xmm2, xmm5
+            add rax, 16
+            add r10, 16
+            sub r9, 1
+            jnz 2b
+            pxor xmm2, xmm0
+            pxor xmm2, xmm1
+            movdqa xmm5, xmm2
+            pslldq xmm5, 8
+            pxor xmm0, xmm5
+            psrldq xmm2, 8
+            pxor xmm1, xmm2
+            movdqa xmm5, xmm0
+            pclmulqdq xmm5, xmm13, 0x00
+            pshufd xmm0, xmm0, 0x4E
+            pxor xmm0, xmm5
+            movdqa xmm5, xmm0
+            pclmulqdq xmm5, xmm13, 0x00
+            pshufd xmm0, xmm0, 0x4E
+            pxor xmm0, xmm5
             pxor xmm0, xmm1
-            movdqu xmm1, [rcx]
-            movdqa xmm2, xmm0
-            pclmulqdq xmm2, xmm1, 0x00
-            movdqa xmm3, xmm0
-            pclmulqdq xmm3, xmm1, 0x11
-            movdqa xmm4, xmm0
-            pclmulqdq xmm4, xmm1, 0x10
-            pclmulqdq xmm0, xmm1, 0x01
-            pxor xmm4, xmm0
-            movdqu xmm0, [rdi + 16]
-            movdqu xmm1, [rcx + 16]
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x00
-            pxor xmm2, xmm5
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x11
-            pxor xmm3, xmm5
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x10
-            pxor xmm4, xmm5
-            pclmulqdq xmm0, xmm1, 0x01
-            pxor xmm4, xmm0
-            movdqu xmm0, [rdi + 32]
-            movdqu xmm1, [rcx + 32]
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x00
-            pxor xmm2, xmm5
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x11
-            pxor xmm3, xmm5
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x10
-            pxor xmm4, xmm5
-            pclmulqdq xmm0, xmm1, 0x01
-            pxor xmm4, xmm0
-            movdqu xmm0, [rdi + 48]
-            movdqu xmm1, [rcx + 48]
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x00
-            pxor xmm2, xmm5
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x11
-            pxor xmm3, xmm5
-            movdqa xmm5, xmm0
-            pclmulqdq xmm5, xmm1, 0x10
-            pxor xmm4, xmm5
-            pclmulqdq xmm0, xmm1, 0x01
-            pxor xmm4, xmm0
-            movdqu [rsi], xmm2
-            movdqu [rsi + 16], xmm4
-            movdqu [rsi + 32], xmm3
+            movdqa xmm15, xmm0
+            mov r9, 8
+            test r8, r8
+            jnz 1b
+            pshufd xmm15, xmm15, 0x4E
+            movdqu [rdx], xmm15
             pxor xmm0, xmm0
             pxor xmm1, xmm1
             pxor xmm2, xmm2
             pxor xmm3, xmm3
             pxor xmm4, xmm4
             pxor xmm5, xmm5
+            pxor xmm6, xmm6
+            pxor xmm13, xmm13
+            pxor xmm14, xmm14
+            pxor xmm15, xmm15
         }
     }
 
-    # multiply the accumulator, xored with the first block, through `count`
-    # blocks, which is 1 or AGGREGATE
+    # absorb `blocks` blocks on ymm, a multiple of AGGREGATE
     #[constant_time("soft")]
-    fun absorb_group(key: *Key, accumulator: *^u64, data: *u8, count: usize) {
-        var staged:  [8]u64;
-        var product: [6]^u64;
-        if (count == AGGREGATE) {
-            multiply4(accumulator, data, ?staged[0], ?key.powers[0], ?product[0]);
+    #[extension("avx2", "vpclmulqdq")]
+    fun absorb_ymm(accumulator: *^u64, data: *u8, powers: *^u64, constants: *Constants,
+        blocks: usize) {
+        asm x86-64 {
+            mov rax, {data}
+            mov rcx, {powers}
+            mov rdx, {accumulator}
+            mov rsi, {constants}
+            mov r8, {blocks}
+            vbroadcasti128 ymm14, [rsi]
+            vmovdqu xmm13, [rsi + 16]
+            vmovdqu xmm15, [rdx]
+            vpshufd xmm15, xmm15, 0x4E
+            1:
+            mov r10, rcx
+            mov r9, 8
+            sub r8, 16
+            vpxor ymm0, ymm0, ymm0
+            vpxor ymm1, ymm1, ymm1
+            vpxor ymm2, ymm2, ymm2
+            2:
+            vmovdqu ymm3, [rax]
+            vpshufb ymm3, ymm3, ymm14
+            vpxor ymm3, ymm3, ymm15
+            vpxor ymm15, ymm15, ymm15
+            vmovdqu ymm4, [r10]
+            vpclmulqdq ymm5, ymm3, ymm4, 0x00
+            vpxor ymm0, ymm0, ymm5
+            vpclmulqdq ymm5, ymm3, ymm4, 0x11
+            vpxor ymm1, ymm1, ymm5
+            vpshufd ymm5, ymm3, 0x4E
+            vpxor ymm5, ymm5, ymm3
+            vpshufd ymm6, ymm4, 0x4E
+            vpxor ymm6, ymm6, ymm4
+            vpclmulqdq ymm5, ymm5, ymm6, 0x00
+            vpxor ymm2, ymm2, ymm5
+            add rax, 32
+            add r10, 32
+            sub r9, 1
+            jnz 2b
+            vextracti128 xmm5, ymm0, 1
+            vpxor xmm0, xmm0, xmm5
+            vextracti128 xmm5, ymm1, 1
+            vpxor xmm1, xmm1, xmm5
+            vextracti128 xmm5, ymm2, 1
+            vpxor xmm2, xmm2, xmm5
+            vpxor xmm2, xmm2, xmm0
+            vpxor xmm2, xmm2, xmm1
+            vpslldq xmm5, xmm2, 8
+            vpxor xmm0, xmm0, xmm5
+            vpsrldq xmm2, xmm2, 8
+            vpxor xmm1, xmm1, xmm2
+            vpclmulqdq xmm5, xmm0, xmm13, 0x00
+            vpshufd xmm0, xmm0, 0x4E
+            vpxor xmm0, xmm0, xmm5
+            vpclmulqdq xmm5, xmm0, xmm13, 0x00
+            vpshufd xmm0, xmm0, 0x4E
+            vpxor xmm0, xmm0, xmm5
+            vpxor xmm15, xmm0, xmm1
+            test r8, r8
+            jnz 1b
+            vpshufd xmm15, xmm15, 0x4E
+            vmovdqu [rdx], xmm15
+            vzeroall
         }
-        or {
-            multiply1(accumulator, data, ?staged[0], ?key.powers[6], ?product[0]);
+    }
+
+    # absorb `blocks` whole 16-byte blocks of public data
+    #
+    # the xmm kernel takes what does not fill a group of the ymm one, first, so
+    # the rest is whole groups.
+    #[constant_time("soft")]
+    pub fun absorb(key: *Key, accumulator: *^u64, data: *u8, blocks: usize, wide: bool) {
+        var narrow: usize = blocks;
+        if (wide) { narrow = blocks % AGGREGATE; }
+        if (narrow != 0) {
+            absorb_xmm(accumulator, data, ?key.powers[0], ?CONSTANTS,
+                (narrow - 1) % XMM_BLOCKS + 1, narrow);
         }
-        reduce(?product[0], accumulator);
-        ct.zeroize((?product[0]):~*^u8, 48);
+        if (narrow != blocks) {
+            absorb_ymm(accumulator, ?data[narrow * BLOCK_SIZE], ?key.powers[0], ?CONSTANTS,
+                blocks - narrow);
+        }
     }
 }
 $or (extensions.ROWS && $mach.build.arch == $mach.arch.aarch64) {
     use std.math.bits;
+
+    # blocks sharing one reduction, and so the powers a key keeps
+    val AGGREGATE: usize = 4;
+
+    # reduce a 256-bit product, three 128-bit partial sums of low, middle and
+    # high products as low and high words, into the canonical accumulator
+    #[constant_time("soft")]
+    fun reduce(product: *^u64, accumulator: *^u64) {
+        val z0: ^u64 = product[0];
+        var z1: ^u64 = product[1] ^ product[2];
+        var z2: ^u64 = product[4] ^ product[3];
+        var z3: ^u64 = product[5];
+        z1             = z1 ^ (z0 << 57) ^ (z0 << 62) ^ (z0 << 63);
+        z2             = z2 ^ z0 ^ (z0 >> 1) ^ (z0 >> 2) ^ (z0 >> 7);
+        z2             = z2 ^ (z1 << 57) ^ (z1 << 62) ^ (z1 << 63);
+        z3             = z3 ^ z1 ^ (z1 >> 1) ^ (z1 >> 2) ^ (z1 >> 7);
+        accumulator[0] = z3;
+        accumulator[1] = z2;
+        z1             = 0;
+        z2             = 0;
+        z3             = 0;
+    }
 
     # 1 staged block against h^1..h^1
     #[constant_time("soft")]
@@ -380,12 +425,28 @@ $or (extensions.ROWS && $mach.build.arch == $mach.arch.aarch64) {
         ct.zeroize((?swapped[0]):~*^u8, 64);
         ct.zeroize((?product[0]):~*^u8, 48);
     }
+
+    # absorb `blocks` whole 16-byte blocks of public data
+    #[constant_time("soft")]
+    pub fun absorb(key: *Key, accumulator: *^u64, data: *u8, blocks: usize, wide: bool) {
+        var done: usize = 0;
+        for (blocks - done >= AGGREGATE) {
+            absorb_group(key, accumulator, ?data[done * BLOCK_SIZE], AGGREGATE);
+            done = done + AGGREGATE;
+        }
+        for (done < blocks) {
+            absorb_group(key, accumulator, ?data[done * BLOCK_SIZE], 1);
+            done = done + 1;
+        }
+    }
 }
 $or {
     # no kernel exists here, and `available` is false, so a key never
     # records this member
+    val AGGREGATE: usize = 1;
+
     #[constant_time("soft")]
-    fun absorb_group(key: *Key, accumulator: *^u64, data: *u8, count: usize) {}
+    pub fun absorb(key: *Key, accumulator: *^u64, data: *u8, blocks: usize, wide: bool) {}
 }
 
 # install the 16-byte subkey, e(k, 0^128), and its powers
@@ -396,32 +457,18 @@ pub fun expand(key: *Key, subkey: *^u8) {
     val carry: ^u64 = 0 - (high >> 63);
     # h * x^-1: one bit left, and x^-1 = x^127 + x^6 + x + 1 when a bit leaves
     var power: [2]^u64;
-    power[0]      = ((high << 1) | (low >> 63)) ^ (0xC200000000000000 & carry);
-    power[1]      = (low << 1) ^ (1 & carry);
-    key.powers[6] = power[1];
-    key.powers[7] = power[0];
+    power[0]                      = ((high << 1) | (low >> 63)) ^ (0xC200000000000000 & carry);
+    power[1]                      = (low << 1) ^ (1 & carry);
+    key.powers[AGGREGATE * 2 - 2] = power[1];
+    key.powers[AGGREGATE * 2 - 1] = power[0];
     var zero:     [16]u8;
     var exponent: usize = 2;
     for (exponent <= AGGREGATE) {
-        absorb_group(key, ?power[0], ?zero[0], 1);
+        absorb(key, ?power[0], ?zero[0], 1, false);
         val slot: usize = (AGGREGATE - exponent) * 2;
         key.powers[slot]     = power[1];
         key.powers[slot + 1] = power[0];
         exponent             = exponent + 1;
     }
     ct.zeroize((?power[0]):~*^u8, 16);
-}
-
-# absorb `blocks` whole 16-byte blocks of public data
-#[constant_time("soft")]
-pub fun absorb(key: *Key, accumulator: *^u64, data: *u8, blocks: usize) {
-    var done: usize = 0;
-    for (blocks - done >= AGGREGATE) {
-        absorb_group(key, accumulator, ?data[done * BLOCK_SIZE], AGGREGATE);
-        done = done + AGGREGATE;
-    }
-    for (done < blocks) {
-        absorb_group(key, accumulator, ?data[done * BLOCK_SIZE], 1);
-        done = done + 1;
-    }
 }
