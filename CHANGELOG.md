@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `aes_gcm.seal_public_with` and `chacha20_poly1305.seal_public` seal plaintext that is public already, with a public suffix after it, and copy neither (#241). The output is what `seal_with` and `seal` give for the two joined.
+
 ## [0.31.1] - 2026-12-24
 
 ### Changed

@@ -399,6 +399,66 @@ test aes_gcm__independent_record_length_differential_vectors {
     ret 0;
 }
 
+# public plaintext and a suffix of up to 17 bytes seal to what the two joined do,
+# with either part empty and the join on every side of a block and a group
+test aead__public_parts_seal_as_the_payload_they_join_to {
+    var key: [32]^u8;
+    fill_secret(?key[0], 9, 32);
+    var nonce:  [12]u8;
+    var aad:    [5]u8;
+    var open:   [2096]u8;
+    var hidden: [2096]^u8;
+    var i:      usize = 0;
+    for (i < 2096) {
+        open[i]   = (i * 7 + 3)::u8;
+        hidden[i] = open[i];
+        i         = i + 1;
+    }
+    var context: aes_gcm.Context = aes_gcm.empty();
+    if (aes_gcm.init(?context, contracts.SecretBytes{data: ?key[0], len: 32}) != contracts.OK) { ret 1; }
+    val key_bytes: contracts.SecretBytes = contracts.SecretBytes{data: ?key[0], len: 32};
+    val nonces:    contracts.Bytes       = contracts.Bytes{data: ?nonce[0], len: 12};
+    val aads:      contracts.Bytes       = contracts.Bytes{data: ?aad[0], len: 5};
+
+    var expected: [2112]u8;
+    var actual:   [2112]u8;
+    val lengths:  [12]usize = [12]usize{0, 1, 15, 16, 17, 63, 64, 65, 511, 512, 1024, 2079};
+    val tails:    [4]usize  = [4]usize{0, 1, 16, 17};
+    var length:   usize     = 0;
+    for (length < 12) {
+        var tail: usize = 0;
+        for (tail < 4) {
+            val text:    usize                 = lengths[length];
+            val payload: usize                 = text + tails[tail];
+            val whole:   contracts.SecretBytes = contracts.SecretBytes{data: ?hidden[0], len: payload};
+            val first:   contracts.Bytes       = contracts.Bytes{data: ?open[0], len: text};
+            val second:  contracts.Bytes       = contracts.Bytes{data: ?open[text], len: tails[tail]};
+            val want:    contracts.Buffer      = contracts.Buffer{data: ?expected[0], capacity: payload + 16};
+            val got:     contracts.Buffer      = contracts.Buffer{data: ?actual[0], capacity: payload + 16};
+
+            var sealed: contracts.Operation = aes_gcm.seal_with(?context, nonces, aads, whole, want);
+            var parts:  contracts.Operation = aes_gcm.seal_public_with(?context, nonces, aads, first, second, got);
+            if (sealed.error != contracts.OK || parts.error != contracts.OK || parts.written != payload + 16) { ret 2; }
+            if (!public_equal(?expected[0], ?actual[0], payload + 16))                                        { ret 3; }
+
+            sealed = chacha20_poly1305.seal(key_bytes, nonces, aads, whole, want);
+            parts  = chacha20_poly1305.seal_public(key_bytes, nonces, aads, first, second, got);
+            if (sealed.error != contracts.OK || parts.error != contracts.OK || parts.written != payload + 16) { ret 4; }
+            if (!public_equal(?expected[0], ?actual[0], payload + 16))                                        { ret 5; }
+            tail = tail + 1;
+        }
+        length = length + 1;
+    }
+
+    val short: contracts.Buffer = contracts.Buffer{data: ?actual[0], capacity: 32};
+    val text:  contracts.Bytes  = contracts.Bytes{data: ?open[0], len: 16};
+    val one:   contracts.Bytes  = contracts.Bytes{data: ?open[16], len: 1};
+    if (aes_gcm.seal_public_with(?context, nonces, aads, text, one, short).error != contracts.OUTPUT_TOO_SMALL)       { ret 6; }
+    if (chacha20_poly1305.seal_public(key_bytes, nonces, aads, text, one, short).error != contracts.OUTPUT_TOO_SMALL) { ret 7; }
+    if (aes_gcm.dnit(?context) != contracts.OK)                                                                       { ret 8; }
+    ret 0;
+}
+
 test aes_gcm__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it {
     var key: [32]^u8;
     fill_secret(?key[0], 3, 32);
