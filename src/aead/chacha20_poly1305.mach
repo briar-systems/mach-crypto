@@ -32,24 +32,27 @@ fun wipe_contexts(chacha: *stream.Context, poly: *mac.Context, key_block: *^u8, 
     ct.zeroize(tag, 16);
 }
 
-# encrypt and authenticate one tls or quic record payload
-#
-# nonce must be exactly 12 bytes. output capacity must cover plaintext plus the
-# 16-byte tag. aad and nonce may overlap output because both are consumed before
-# the first output write. secret and public buffers cannot alias by contract.
+# seal the plaintext and then the suffix as one payload
+# ---
+# [B]:    a plaintext byte, u8 or ^u8
+# text:   the plaintext, text_len bytes
+# suffix: public bytes sealed after it
 #[constant_time("soft")]
-pub fun seal(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.Bytes,
-    plaintext: contracts.SecretBytes, output: contracts.Buffer) contracts.Operation {
+fun seal_parts[B](key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.Bytes,
+    text: *B, text_len: usize, suffix: contracts.Bytes, output: contracts.Buffer) contracts.Operation {
     if (key.len != KEY_SIZE)                          { ret failed(contracts.INVALID_KEY); }
     if (key.data == nil)                              { ret failed(contracts.INVALID_INPUT); }
     if (nonce.len != NONCE_SIZE || nonce.data == nil) { ret failed(contracts.INVALID_INPUT); }
     if (aad.len != 0 && aad.data == nil)              { ret failed(contracts.INVALID_INPUT); }
-    if (plaintext.len != 0 && plaintext.data == nil)  { ret failed(contracts.INVALID_INPUT); }
-    if (plaintext.len::u64 > MAX_PLAINTEXT_SIZE)      { ret failed(contracts.INVALID_INPUT); }
-    if (output.capacity < TAG_SIZE || output.capacity - TAG_SIZE < plaintext.len) {
+    if (text_len != 0 && text == nil)                 { ret failed(contracts.INVALID_INPUT); }
+    if (suffix.len != 0 && suffix.data == nil)        { ret failed(contracts.INVALID_INPUT); }
+    if (text_len::u64 > MAX_PLAINTEXT_SIZE || suffix.len::u64 > MAX_PLAINTEXT_SIZE - text_len::u64) {
+        ret failed(contracts.INVALID_INPUT);
+    }
+    val payload: usize = text_len + suffix.len;
+    if (output.capacity < TAG_SIZE || output.capacity - TAG_SIZE < payload) {
         ret failed(contracts.OUTPUT_TOO_SMALL);
     }
-    val required: usize = plaintext.len + TAG_SIZE;
     if (output.data == nil) { ret failed(contracts.INVALID_INPUT); }
 
     var chacha:       stream.Context;
@@ -76,29 +79,56 @@ pub fun seal(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.
     ct.zeroize(?keystream[0], 64);
     var offset:  usize = 0;
     var counter: u32   = 1;
-    for (offset < plaintext.len) {
+    for (offset < payload) {
         stream.block(?chacha, counter, ?keystream[0]);
-        var take: usize = plaintext.len - offset;
+        var take: usize = payload - offset;
         if (take > 64) { take = 64; }
         var i: usize = 0;
+        for (i < take && offset + i < text_len) {
+            output.data[offset + i] = (text[offset + i] ^ keystream[i]):>u8;
+            i                       = i + 1;
+        }
         for (i < take) {
-            output.data[offset + i] = (plaintext.data[offset + i] ^ keystream[i]):>u8;
+            output.data[offset + i] = (suffix.data[offset + i - text_len] ^ keystream[i]):>u8;
             i                       = i + 1;
         }
         offset = offset + take;
-        if (offset < plaintext.len) { counter = counter + 1; }
+        if (offset < payload) { counter = counter + 1; }
     }
     ct.zeroize(?keystream[0], 64);
-    mac.update_padded(?poly, output.data, plaintext.len);
-    mac.update_lengths(?poly, aad.len, plaintext.len);
+    mac.update_padded(?poly, output.data, payload);
+    mac.update_lengths(?poly, aad.len, payload);
     mac.final(?poly, ?tag[0]);
     var i: usize = 0;
     for (i < TAG_SIZE) {
-        output.data[plaintext.len + i] = tag[i]:>u8;
-        i                              = i + 1;
+        output.data[payload + i] = tag[i]:>u8;
+        i                        = i + 1;
     }
     wipe_contexts(?chacha, ?poly, ?key_block[0], ?tag[0]);
-    ret contracts.Operation{error: contracts.OK, written: required};
+    ret contracts.Operation{error: contracts.OK, written: payload + TAG_SIZE};
+}
+
+# encrypt and authenticate one tls or quic record payload
+#
+# nonce must be exactly 12 bytes. output capacity must cover plaintext plus the
+# 16-byte tag. aad and nonce may overlap output because both are consumed before
+# the first output write. secret and public buffers cannot alias by contract.
+#[constant_time("soft")]
+pub fun seal(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.Bytes,
+    plaintext: contracts.SecretBytes, output: contracts.Buffer) contracts.Operation {
+    ret seal_parts[^u8](key, nonce, aad, plaintext.data, plaintext.len,
+        contracts.Bytes{data: nil, len: 0}, output);
+}
+
+# seal a payload that is public already, in two parts and without a copy
+#
+# the output is what seal gives for the plaintext with the suffix after it, so a
+# tls 1.3 content type needs no room behind the content. the contract is seal's,
+# and neither part may overlap output.
+#[constant_time("soft")]
+pub fun seal_public(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.Bytes,
+    plaintext: contracts.Bytes, suffix: contracts.Bytes, output: contracts.Buffer) contracts.Operation {
+    ret seal_parts[u8](key, nonce, aad, plaintext.data, plaintext.len, suffix, output);
 }
 
 # authenticate and decrypt one tls or quic record payload
