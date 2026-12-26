@@ -1,3 +1,4 @@
 # block cipher module surface
 
 fwd crypto.cipher.aes;
+fwd crypto.cipher.aes_cbc;

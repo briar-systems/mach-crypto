@@ -1,0 +1,332 @@
+# hardware aes decryption: aes-ni on x86_64, the armv8 aes rounds on aarch64
+#
+# the decrypting half of crypto.internal.aes.hardware. both instruction sets
+# run the fips 197 equivalent inverse cipher, whose round keys are the
+# encryption ones in reverse order with the inverse column mix applied to all
+# but the first and the last. this module holds that schedule and the kernels
+# that read it, so a context that only encrypts carries and computes none of it.
+#
+# each kernel carries `#[extension("aes")]` and runs only for a context that
+# recorded the hardware member. the only branches are on the round count, which
+# is public. every kernel clears the vector registers it used before it returns.
+
+use crypto.internal.aes.hardware;
+use crypto.internal.extensions;
+use std.crypto.ct;
+use std.types.size.usize;
+
+pub val BLOCK_SIZE:      usize = 16;
+pub val PARALLEL_BLOCKS: usize = hardware.PARALLEL_BLOCKS;
+
+# the round keys of the equivalent inverse cipher, in the order it adds them
+pub rec Schedule {
+    round_keys: [240]^u8;
+}
+
+#[constant_time("soft")]
+pub fun wipe(schedule: *Schedule) {
+    ct.zeroize(?schedule.round_keys[0], 240);
+}
+
+$if (extensions.ROWS && $mach.build.arch == $mach.arch.x86_64) {
+    # reverse the round keys, with the inverse column mix on the inner ones
+    #[constant_time("soft")]
+    #[extension("aes")]
+    fun invert_keys(keys: *^u8, rounds: usize, inverse: *^u8) {
+        asm x86-64 {
+            mov rax, {keys}
+            mov rdx, {inverse}
+            mov r10, {rounds}
+            shl r10, 4
+            mov r11, 16
+            movdqu xmm0, [rax + r10]
+            movdqu [rdx], xmm0
+            sub r10, 16
+            1:
+            movdqu xmm0, [rax + r10]
+            aesimc xmm0, xmm0
+            movdqu [rdx + r11], xmm0
+            add r11, 16
+            sub r10, 16
+            jnz 1b
+            movdqu xmm0, [rax]
+            movdqu [rdx + r11], xmm0
+            pxor xmm0, xmm0
+        }
+    }
+
+    # 1 block
+    #[constant_time("soft")]
+    #[extension("aes")]
+    fun decrypt1(keys: *^u8, rounds: usize, input: *^u8, output: *^u8) {
+        asm x86-64 {
+            mov rax, {keys}
+            mov rcx, {input}
+            mov rdx, {output}
+            mov r10, {rounds}
+            shl r10, 4
+            mov r11, 16
+            movdqu xmm0, [rcx]
+            movdqu xmm8, [rax]
+            pxor xmm0, xmm8
+            1:
+            movdqu xmm8, [rax + r11]
+            aesdec xmm0, xmm8
+            add r11, 16
+            cmp r11, r10
+            jne 1b
+            movdqu xmm8, [rax + r10]
+            aesdeclast xmm0, xmm8
+            movdqu [rdx], xmm0
+            pxor xmm0, xmm0
+            pxor xmm8, xmm8
+        }
+    }
+
+    # 8 blocks
+    #[constant_time("soft")]
+    #[extension("aes")]
+    fun decrypt8(keys: *^u8, rounds: usize, input: *^u8, output: *^u8) {
+        asm x86-64 {
+            mov rax, {keys}
+            mov rcx, {input}
+            mov rdx, {output}
+            mov r10, {rounds}
+            shl r10, 4
+            mov r11, 16
+            movdqu xmm0, [rcx]
+            movdqu xmm1, [rcx + 16]
+            movdqu xmm2, [rcx + 32]
+            movdqu xmm3, [rcx + 48]
+            movdqu xmm4, [rcx + 64]
+            movdqu xmm5, [rcx + 80]
+            movdqu xmm6, [rcx + 96]
+            movdqu xmm7, [rcx + 112]
+            movdqu xmm8, [rax]
+            pxor xmm0, xmm8
+            pxor xmm1, xmm8
+            pxor xmm2, xmm8
+            pxor xmm3, xmm8
+            pxor xmm4, xmm8
+            pxor xmm5, xmm8
+            pxor xmm6, xmm8
+            pxor xmm7, xmm8
+            1:
+            movdqu xmm8, [rax + r11]
+            aesdec xmm0, xmm8
+            aesdec xmm1, xmm8
+            aesdec xmm2, xmm8
+            aesdec xmm3, xmm8
+            aesdec xmm4, xmm8
+            aesdec xmm5, xmm8
+            aesdec xmm6, xmm8
+            aesdec xmm7, xmm8
+            add r11, 16
+            cmp r11, r10
+            jne 1b
+            movdqu xmm8, [rax + r10]
+            aesdeclast xmm0, xmm8
+            aesdeclast xmm1, xmm8
+            aesdeclast xmm2, xmm8
+            aesdeclast xmm3, xmm8
+            aesdeclast xmm4, xmm8
+            aesdeclast xmm5, xmm8
+            aesdeclast xmm6, xmm8
+            aesdeclast xmm7, xmm8
+            movdqu [rdx], xmm0
+            movdqu [rdx + 16], xmm1
+            movdqu [rdx + 32], xmm2
+            movdqu [rdx + 48], xmm3
+            movdqu [rdx + 64], xmm4
+            movdqu [rdx + 80], xmm5
+            movdqu [rdx + 96], xmm6
+            movdqu [rdx + 112], xmm7
+            pxor xmm0, xmm0
+            pxor xmm1, xmm1
+            pxor xmm2, xmm2
+            pxor xmm3, xmm3
+            pxor xmm4, xmm4
+            pxor xmm5, xmm5
+            pxor xmm6, xmm6
+            pxor xmm7, xmm7
+            pxor xmm8, xmm8
+        }
+    }
+}
+$or (extensions.ROWS && $mach.build.arch == $mach.arch.aarch64) {
+    # reverse the round keys, with the inverse column mix on the inner ones
+    #[constant_time("soft")]
+    #[extension("aes")]
+    fun invert_keys(keys: *^u8, rounds: usize, inverse: *^u8) {
+        asm armv8-a {
+            ldr x9, {keys}
+            ldr x10, {inverse}
+            ldr x12, {rounds}
+            lsl x12, x12, 4
+            ldr q0, [x9, x12]
+            str q0, [x10]
+            sub x12, x12, 16
+            // the store address stays the pointer that was given, which is what
+            // states that the round keys are secret
+            mov x13, 16
+            1:
+            ldr q0, [x9, x12]
+            aesimc v0.16b, v0.16b
+            str q0, [x10, x13]
+            add x13, x13, 16
+            sub x12, x12, 16
+            cbnz x12, 1b
+            ldr q0, [x9]
+            str q0, [x10, x13]
+            eor v0.16b, v0.16b, v0.16b
+        }
+    }
+
+    # 1 block
+    #
+    # aesd adds its round key first, so the last two keys stand outside the loop.
+    #[constant_time("soft")]
+    #[extension("aes")]
+    fun decrypt1(keys: *^u8, rounds: usize, input: *^u8, output: *^u8) {
+        asm armv8-a {
+            ldr x9, {keys}
+            ldr x10, {input}
+            ldr x11, {output}
+            ldr x12, {rounds}
+            sub x12, x12, 1
+            ld1 {v0.16b}, [x10]
+            1:
+            ld1 {v16.16b}, [x9], 16
+            aesd v0.16b, v16.16b
+            aesimc v0.16b, v0.16b
+            sub x12, x12, 1
+            cbnz x12, 1b
+            ld1 {v16.16b}, [x9], 16
+            ld1 {v17.16b}, [x9]
+            aesd v0.16b, v16.16b
+            eor v0.16b, v0.16b, v17.16b
+            st1 {v0.16b}, [x11]
+            eor v0.16b, v0.16b, v0.16b
+            eor v16.16b, v16.16b, v16.16b
+            eor v17.16b, v17.16b, v17.16b
+        }
+    }
+
+    # 8 blocks
+    #[constant_time("soft")]
+    #[extension("aes")]
+    fun decrypt8(keys: *^u8, rounds: usize, input: *^u8, output: *^u8) {
+        asm armv8-a {
+            ldr x9, {keys}
+            ldr x10, {input}
+            ldr x11, {output}
+            ldr x12, {rounds}
+            sub x12, x12, 1
+            ld1 {v0.16b}, [x10], 16
+            ld1 {v1.16b}, [x10], 16
+            ld1 {v2.16b}, [x10], 16
+            ld1 {v3.16b}, [x10], 16
+            ld1 {v4.16b}, [x10], 16
+            ld1 {v5.16b}, [x10], 16
+            ld1 {v6.16b}, [x10], 16
+            ld1 {v7.16b}, [x10]
+            1:
+            ld1 {v16.16b}, [x9], 16
+            aesd v0.16b, v16.16b
+            aesimc v0.16b, v0.16b
+            aesd v1.16b, v16.16b
+            aesimc v1.16b, v1.16b
+            aesd v2.16b, v16.16b
+            aesimc v2.16b, v2.16b
+            aesd v3.16b, v16.16b
+            aesimc v3.16b, v3.16b
+            aesd v4.16b, v16.16b
+            aesimc v4.16b, v4.16b
+            aesd v5.16b, v16.16b
+            aesimc v5.16b, v5.16b
+            aesd v6.16b, v16.16b
+            aesimc v6.16b, v6.16b
+            aesd v7.16b, v16.16b
+            aesimc v7.16b, v7.16b
+            sub x12, x12, 1
+            cbnz x12, 1b
+            ld1 {v16.16b}, [x9], 16
+            ld1 {v17.16b}, [x9]
+            aesd v0.16b, v16.16b
+            eor v0.16b, v0.16b, v17.16b
+            aesd v1.16b, v16.16b
+            eor v1.16b, v1.16b, v17.16b
+            aesd v2.16b, v16.16b
+            eor v2.16b, v2.16b, v17.16b
+            aesd v3.16b, v16.16b
+            eor v3.16b, v3.16b, v17.16b
+            aesd v4.16b, v16.16b
+            eor v4.16b, v4.16b, v17.16b
+            aesd v5.16b, v16.16b
+            eor v5.16b, v5.16b, v17.16b
+            aesd v6.16b, v16.16b
+            eor v6.16b, v6.16b, v17.16b
+            aesd v7.16b, v16.16b
+            eor v7.16b, v7.16b, v17.16b
+            st1 {v0.16b}, [x11], 16
+            st1 {v1.16b}, [x11], 16
+            st1 {v2.16b}, [x11], 16
+            st1 {v3.16b}, [x11], 16
+            st1 {v4.16b}, [x11], 16
+            st1 {v5.16b}, [x11], 16
+            st1 {v6.16b}, [x11], 16
+            st1 {v7.16b}, [x11]
+            eor v0.16b, v0.16b, v0.16b
+            eor v1.16b, v1.16b, v1.16b
+            eor v2.16b, v2.16b, v2.16b
+            eor v3.16b, v3.16b, v3.16b
+            eor v4.16b, v4.16b, v4.16b
+            eor v5.16b, v5.16b, v5.16b
+            eor v6.16b, v6.16b, v6.16b
+            eor v7.16b, v7.16b, v7.16b
+            eor v16.16b, v16.16b, v16.16b
+            eor v17.16b, v17.16b, v17.16b
+        }
+    }
+}
+
+$if (extensions.ROWS && ($mach.build.arch == $mach.arch.x86_64
+    || $mach.build.arch == $mach.arch.aarch64)) {
+    # derive the schedule from the encryption one, which stays as it is
+    # ---
+    # schedule: written up to its last round key
+    # forward:  the expanded encryption key
+    # rounds:   10 or 14
+    #[constant_time("soft")]
+    pub fun derive(schedule: *Schedule, forward: *hardware.Schedule, rounds: usize) {
+        invert_keys(?forward.round_keys[0], rounds, ?schedule.round_keys[0]);
+    }
+
+    # decrypt `count` consecutive blocks, between one and PARALLEL_BLOCKS
+    #
+    # a full group runs through the wide kernel and a shorter one a block at a
+    # time. input and output may be the same storage.
+    #[constant_time("soft")]
+    pub fun decrypt_blocks(schedule: *Schedule, rounds: usize, input: *^u8, output: *^u8,
+        count: usize) {
+        val keys: *^u8 = ?schedule.round_keys[0];
+        if (count == PARALLEL_BLOCKS) {
+            decrypt8(keys, rounds, input, output);
+            ret;
+        }
+        var block: usize = 0;
+        for (block < count) {
+            decrypt1(keys, rounds, ?input[block * BLOCK_SIZE], ?output[block * BLOCK_SIZE]);
+            block = block + 1;
+        }
+    }
+}
+$or {
+    # no kernel exists here, and a context never records the hardware member
+    #[constant_time("soft")]
+    pub fun derive(schedule: *Schedule, forward: *hardware.Schedule, rounds: usize) {}
+
+    #[constant_time("soft")]
+    pub fun decrypt_blocks(schedule: *Schedule, rounds: usize, input: *^u8, output: *^u8,
+        count: usize) {}
+}

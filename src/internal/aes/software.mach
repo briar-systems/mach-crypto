@@ -1,8 +1,14 @@
-# secret-state bitsliced aes-128 and aes-256 encryption
+# secret-state bitsliced aes-128 and aes-256, both directions
 #
 # the state is eight 64-bit bit planes holding up to four blocks at once. bit
 # `row * 16 + column * 4 + block` of plane `b` is bit `b` of that state byte, so
 # shift rows is a nibble rotation within a row and mix columns a 16-bit rotation.
+#
+# decryption is the fips 197 inverse cipher, which reads the same schedule from
+# its last round to its first. each inverse step is the forward one between
+# linear layers, so there is one s-box circuit and one column mix.
+# what the two directions share is inlined into both, but for that circuit, so
+# neither pays for the other in calls.
 #
 # this is the portable member behind crypto.internal.aes. the dispatcher
 # validates the key, so `expand` takes one whose length is already 16 or 32.
@@ -301,6 +307,7 @@ pub fun expand(schedule: *Schedule, key: contracts.SecretBytes) usize {
 }
 
 #[constant_time("soft")]
+#[inline("always")]
 fun add_round_key(schedule: *Schedule, q: *^u64, round: usize) {
     var plane: usize = 0;
     for (plane < 8) {
@@ -313,6 +320,7 @@ fun add_round_key(schedule: *Schedule, q: *^u64, round: usize) {
 }
 
 #[constant_time("soft")]
+#[inline("always")]
 fun shift_rows(q: *^u64) {
     var plane: usize = 0;
     for (plane < 8) {
@@ -341,6 +349,7 @@ fun rotate_half(x: ^u64) ^u64 {
 }
 
 #[constant_time("soft")]
+#[inline("always")]
 fun mix_columns(q: *^u64) {
     val q0: ^u64 = q[0];
     val q1: ^u64 = q[1];
@@ -370,6 +379,7 @@ fun mix_columns(q: *^u64) {
 }
 
 #[constant_time("soft")]
+#[inline("always")]
 fun load_blocks(q: *^u64, input: *^u8, count: usize) {
     var plane: usize = 0;
     for (plane < 8) {
@@ -394,6 +404,7 @@ fun load_blocks(q: *^u64, input: *^u8, count: usize) {
 }
 
 #[constant_time("soft")]
+#[inline("always")]
 fun unload_blocks(q: *^u64, output: *^u8, count: usize) {
     var block: usize = 0;
     for (block < count) {
@@ -441,6 +452,110 @@ pub fun encrypt_blocks(schedule: *Schedule, rounds: usize, input: *^u8, output: 
 #[constant_time("soft")]
 pub fun encrypt(schedule: *Schedule, rounds: usize, input: *^u8, output: *^u8) {
     encrypt_blocks(schedule, rounds, input, output, 1);
+}
+
+# the inverse of the s-box's affine step over eight bit planes
+#
+# bit i becomes bits i + 2, i + 5 and i + 7 of the byte, with 0x05 added.
+#[constant_time("soft")]
+fun undo_affine(q: *^u64) {
+    val q0: ^u64 = q[0];
+    val q1: ^u64 = q[1];
+    val q2: ^u64 = q[2];
+    val q3: ^u64 = q[3];
+    val q4: ^u64 = q[4];
+    val q5: ^u64 = q[5];
+    val q6: ^u64 = q[6];
+    val q7: ^u64 = q[7];
+
+    q[0] = ~(q2 ^ q5 ^ q7);
+    q[1] = q3 ^ q6 ^ q0;
+    q[2] = ~(q4 ^ q7 ^ q1);
+    q[3] = q5 ^ q0 ^ q2;
+    q[4] = q6 ^ q1 ^ q3;
+    q[5] = q7 ^ q2 ^ q4;
+    q[6] = q0 ^ q3 ^ q5;
+    q[7] = q1 ^ q4 ^ q6;
+}
+
+# the inverse s-box over eight bit planes, through the forward circuit
+#
+# the s-box is the affine step A after the field inversion I, and I is its own
+# inverse. so I is the s-box with A undone after it, and the inverse s-box, I
+# with A undone before it, is the s-box with A undone on both sides.
+#[constant_time("soft")]
+fun inverse_substitute(q: *^u64) {
+    undo_affine(q);
+    substitute(q);
+    undo_affine(q);
+}
+
+#[constant_time("soft")]
+fun inverse_shift_rows(q: *^u64) {
+    var plane: usize = 0;
+    for (plane < 8) {
+        val x: ^u64 = q[plane];
+        q[plane] = (x & 0x000000000000FFFF)
+            | ((x & 0x000000000FFF0000) << 4)
+            | ((x & 0x00000000F0000000) >> 12)
+            | ((x & 0x0000FF0000000000) >> 8)
+            | ((x & 0x000000FF00000000) << 8)
+            | ((x & 0xFFF0000000000000) >> 4)
+            | ((x & 0x000F000000000000) << 12);
+        plane = plane + 1;
+    }
+}
+
+# the inverse column mix, through the forward one
+#
+# its matrix, the circulant of 14, 11, 13 and 9, is the forward one times the
+# circulant of 5, 0, 4 and 0. the second adds to each byte four times its sum
+# with the byte two rows away.
+#[constant_time("soft")]
+fun inverse_mix_columns(q: *^u64) {
+    val t0: ^u64 = q[0] ^ rotate_half(q[0]);
+    val t1: ^u64 = q[1] ^ rotate_half(q[1]);
+    val t2: ^u64 = q[2] ^ rotate_half(q[2]);
+    val t3: ^u64 = q[3] ^ rotate_half(q[3]);
+    val t4: ^u64 = q[4] ^ rotate_half(q[4]);
+    val t5: ^u64 = q[5] ^ rotate_half(q[5]);
+    val t6: ^u64 = q[6] ^ rotate_half(q[6]);
+    val t7: ^u64 = q[7] ^ rotate_half(q[7]);
+
+    # doubled twice, where each doubling folds the top bit back in by 0x1b
+    q[0] = q[0] ^ t6;
+    q[1] = q[1] ^ t6 ^ t7;
+    q[2] = q[2] ^ t0 ^ t7;
+    q[3] = q[3] ^ t1 ^ t6;
+    q[4] = q[4] ^ t2 ^ t6 ^ t7;
+    q[5] = q[5] ^ t3 ^ t7;
+    q[6] = q[6] ^ t4;
+    q[7] = q[7] ^ t5;
+    mix_columns(q);
+}
+
+# decrypt `count` consecutive blocks in one bitsliced pass
+#
+# the contract is encrypt_blocks', over the same schedule.
+#[constant_time("soft")]
+pub fun decrypt_blocks(schedule: *Schedule, rounds: usize, input: *^u8, output: *^u8,
+    count: usize) {
+    var q: [8]^u64;
+    load_blocks(?q[0], input, count);
+    add_round_key(schedule, ?q[0], rounds);
+    var round: usize = rounds - 1;
+    for (round > 0) {
+        inverse_shift_rows(?q[0]);
+        inverse_substitute(?q[0]);
+        add_round_key(schedule, ?q[0], round);
+        inverse_mix_columns(?q[0]);
+        round = round - 1;
+    }
+    inverse_shift_rows(?q[0]);
+    inverse_substitute(?q[0]);
+    add_round_key(schedule, ?q[0], 0);
+    unload_blocks(?q[0], output, count);
+    ct.zeroize((?q[0]):~*^u8, 64);
 }
 
 #[testing]
@@ -493,6 +608,30 @@ test aes__bitsliced_s_box_matches_the_fips_197_definition_for_every_byte {
         if (word[1]:>u8 != reference_substitute((value ^ 0xA5)::u8)) { ret 3; }
         if (word[2]:>u8 != reference_substitute((255 - value)::u8))  { ret 4; }
         if (word[3]:>u8 != reference_substitute((value * 7)::u8))    { ret 5; }
+        value = value + 1;
+    }
+    ret 0;
+}
+
+test aes__bitsliced_inverse_s_box_undoes_the_fips_197_definition_for_every_byte {
+    var value: u16 = 0;
+    for (value < 256) {
+        # the substituted byte in every byte position of a block
+        var planes: [8]^u64;
+        var block:  [16]^u8;
+        var i:      usize = 0;
+        for (i < BLOCK_SIZE) {
+            block[i] = reference_substitute(value::u8);
+            i        = i + 1;
+        }
+        load_blocks(?planes[0], ?block[0], 1);
+        inverse_substitute(?planes[0]);
+        unload_blocks(?planes[0], ?block[0], 1);
+        i = 0;
+        for (i < BLOCK_SIZE) {
+            if (block[i]:>u8 != value::u8) { ret 1; }
+            i = i + 1;
+        }
         value = value + 1;
     }
     ret 0;
