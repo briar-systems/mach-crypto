@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.31.3] - 2026-12-26
+
 ### Added
 
 - `aes.decrypt_block` decrypts one block under the context that `aes.encrypt_block` takes (#225). A context keeps its size and its cost to set up, since decryption derives its round keys for the call.
