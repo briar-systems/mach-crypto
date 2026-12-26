@@ -6,6 +6,7 @@
 
 - `aes.decrypt_block` decrypts one block under the context that `aes.encrypt_block` takes (#225). A context keeps its size and its cost to set up, since decryption derives its round keys for the call.
 - `crypto.cipher.aes_cbc` encrypts and decrypts whole blocks in CBC mode under an `aes.Context`, in place or apart and in any number of chunks (#225). It authenticates nothing and leaves padding to the caller.
+- SHA-1 following FIPS 180-4, for legacy formats that name it and never for new integrity, signature or authentication purposes (#223). `hash.Sha1` hashes public input with the transcript contract of `hash.Sha256`, and `hash.Sha1Secret` takes secret or public input on a secret-typed state and writes a secret digest. `crypto.hash.sha1` is the primitive under both.
 
 ## [0.31.2] - 2026-12-24
 

@@ -2,6 +2,10 @@ category	project	algorithm	vector_source	filter
 official-vector	.	sha-256,sha-384	NIST FIPS 180-4	crypto.test.hash#hash__nist_empty_and_abc_vectors_preserve_snapshots
 official-vector	.	sha-256,sha-384	NIST FIPS 180-4	crypto.test.hash#hash__splits_and_byte_fragments_match_nist_multiblock_vectors
 official-vector	.	sha-256,sha-384	NIST FIPS 180-4	crypto.test.hash#hash__million_byte_nist_vectors_span_repeated_fragments
+official-vector	.	sha-1	NIST FIPS 180-4	crypto.test.sha1#sha1__fips_180_4_vectors_at_every_split
+official-vector	.	sha-1	NIST FIPS 180-4	crypto.test.sha1#sha1__fips_180_4_million_byte_vector
+official-vector	.	sha-1	NIST CAVP SHA1ShortMsg and SHA1LongMsg	crypto.test.sha1#sha1__nist_cavp_short_and_long_messages
+official-vector	.	sha-1	NIST CAVP SHA1Monte	crypto.test.sha1#sha1__nist_cavp_monte_carlo_chain
 official-vector	.	hmac-sha-256,hmac-sha-384	RFC 4231	crypto.test.mac#hmac__rfc_4231_sha_256_and_sha_384_vectors
 official-vector	.	hmac-sha-256,hmac-sha-384	RFC 4231	crypto.test.mac#hmac__rfc_4231_multiblock_message_vectors
 official-vector	.	hkdf-sha-256	RFC 5869	crypto.test.mac#hkdf__rfc_5869_sha_256_case_one
@@ -31,6 +35,7 @@ official-vector	.	rsa-pkcs1-sha512	Wycheproof rsa_signature_2048_sha512 and rsa_
 official-vector	.	rsa-pss-sha512	Wycheproof rsa_pss_4096_sha512_mgf1_64	crypto.test.signature#rsa_pss__wycheproof_sha_512_vectors
 differential	.	sha-256	independent Python hashlib and coreutils vector	crypto.hash.sha256#sha256__largest_single_block_message_known_answer
 differential	.	sha-384	independent Python hashlib and coreutils vector	crypto.hash.sha512#sha384__largest_single_block_message_known_answer
+differential	.	sha-1	independent Python hashlib and OpenSSL vectors	crypto.test.sha1#sha1__hashlib_block_boundaries_and_every_split
 differential	.	hmac-sha-256,hmac-sha-384	independent Python hmac and OpenSSL vectors	crypto.test.mac#hmac__keys_at_and_one_past_the_block_size_match_independent_vectors
 differential	.	hkdf-sha-384	independent Python hashlib vector	crypto.test.mac#hkdf__sha_384_extract_and_expand_agree_with_independent_vectors
 differential	.	aes-128-gcm,aes-256-gcm	independent Python cryptography AES-GCM	crypto.test.aead#aes_gcm__independent_record_length_differential_vectors
@@ -59,6 +64,7 @@ differential	.	key-containers	independent OpenSSL vectors	crypto.test.encoding#k
 differential	.	der	independent OpenSSL CMS with a freetsa.org RFC 3161 token	crypto.test.encoding#der__an_openssl_cms_signeddata_with_a_freetsa_rfc_3161_token_parses_and_rewrites
 differential	.	ecdsa-p256-sha384,ecdsa-p521-sha256,ecdsa-p521-sha384	independent OpenSSL-compatible signer (Python cryptography)	crypto.test.signature#ecdsa__openssl_vectors_for_the_pairings_wycheproof_lacks
 invalid-input	.	sha-256,sha-384	mach-crypto bounded transcript contract	crypto.test.hash#hash__validation_and_overflow_failures_preserve_state_and_output
+invalid-input	.	sha-1	mach-crypto bounded transcript contract	crypto.test.sha1#sha1__refusals_preserve_state_and_output
 invalid-input	.	hmac-sha-256,hmac-sha-384	mach-crypto bounded output contract	crypto.test.mac#hmac__output_overlap_and_failures_have_defined_behavior
 invalid-input	.	hkdf-sha-256,hkdf-sha-384	RFC 5869 and mach-crypto bounded output contract	crypto.test.mac#hkdf__limits_capacities_and_invalid_inputs_do_not_write
 invalid-input	.	aes-128-gcm,aes-256-gcm	mach-crypto AEAD contract	crypto.test.aead#aes_gcm__validation_and_capacity_failures_leave_output_unchanged
@@ -89,6 +95,7 @@ zeroization	.	secret-storage	mach-crypto typed destruction contract	crypto.test.
 zeroization	.	secret-storage	mach-crypto typed destruction contract	crypto.test.secret#secret_array__wiping_allocator_owns_the_only_release_wipe
 zeroization	.	secret-storage	mach-std typed operating-system boundary	crypto.test.system#system__native_allocator_owns_deeply_secret_records
 zeroization	.	sha-256,sha-384	mach-crypto transcript lifecycle contract	crypto.test.hash#hash__snapshot_continues_and_final_consumes_only_after_success
+zeroization	.	sha-1	mach-crypto transcript lifecycle contract	crypto.test.sha1#sha1__final_and_dnit_wipe_the_secret_state
 zeroization	.	aes-128-gcm,aes-256-gcm	mach-crypto authenticated release contract	crypto.test.aead#aes_gcm__authentication_failures_clear_output_before_release
 zeroization	.	aes-128-gcm,aes-256-gcm	mach-crypto keyed context contract	crypto.test.aead#aes_gcm__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it
 zeroization	.	aes-128,aes-256	mach-crypto keyed context contract	crypto.test.cipher#aes__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it

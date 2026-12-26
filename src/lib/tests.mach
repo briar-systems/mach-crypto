@@ -14,5 +14,6 @@ use group_tests:     crypto.test.group;
 use hash_tests:      crypto.test.hash;
 use mac_tests:       crypto.test.mac;
 use secret_tests:    crypto.test.secret;
+use sha1_tests:      crypto.test.sha1;
 use signature_tests: crypto.test.signature;
 use system_tests:    crypto.test.system;

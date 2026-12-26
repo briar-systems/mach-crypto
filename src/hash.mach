@@ -1,4 +1,4 @@
-# bounded public transcript hashing, and BLAKE2b contexts
+# bounded public transcript hashing, and BLAKE2b and legacy SHA-1 contexts
 #
 # the transcript is public by contract, so sha-256 runs on std's public state,
 # which dispatches to sha-ni or armv8 sha2 where the processor has it. sha-384
@@ -8,9 +8,14 @@
 # under any parameter block. `Blake2bSecret` runs on the secret-typed state: it
 # takes an optional secret key and secret or public input, and writes a secret
 # digest. `mac_blake2b` and `mac_blake2b_secret` are its one-shot keyed form
+#
+# sha-1 has the same pair, `Sha1` and `Sha1Secret`, for legacy formats that
+# name it. it is broken, so never use it for new integrity, signature or
+# authentication purposes
 
 use crypto.contracts;
 use crypto.hash.blake2b;
+use crypto.hash.sha1;
 use crypto.hash.sha256;
 use crypto.hash.sha512;
 use crypto.internal.lift;
@@ -437,4 +442,187 @@ pub fun mac_blake2b(params: blake2b.Params, key: contracts.SecretBytes,
     }
     ct.zeroize(?tag[0], BLAKE2B_MAX_DIGEST_SIZE);
     ret result;
+}
+
+pub val SHA1_DIGEST_SIZE: usize = 20;
+
+# a public SHA-1 hash, for legacy formats only
+# ---
+# inner: the primitive's state
+# state: `EMPTY` or `ACTIVE`
+pub rec Sha1 {
+    inner: sha1.State;
+    state: State;
+}
+
+# a SHA-1 hash on the secret-typed state, for legacy formats that hash a
+# password or a key
+# ---
+# inner: the primitive's secret state
+# state: `EMPTY` or `ACTIVE`
+pub rec Sha1Secret {
+    inner: sha1.SecretState;
+    state: State;
+}
+
+fun clear_sha1(inner: *sha1.State) {
+    var zero: sha1.State;
+    @inner = zero;
+}
+
+# an empty context, which refuses use until `sha1_init`
+pub fun empty_sha1() Sha1 {
+    var context: Sha1;
+    clear_sha1(?context.inner);
+    context.state = EMPTY;
+    ret context;
+}
+
+# an empty secret context, which refuses use until `sha1_secret_init`
+pub fun empty_sha1_secret() Sha1Secret {
+    var context: Sha1Secret;
+    sha1.secret_dnit(?context.inner);
+    context.state = EMPTY;
+    ret context;
+}
+
+#[constant_time("soft")]
+fun valid_sha1_inner[S](inner: *S) bool {
+    ret inner.buf_len < sha1.BLOCK_SIZE && inner.total <= lift.SHA1_MAX_BYTES &&
+        inner.buf_len == (inner.total % sha1.BLOCK_SIZE::u64)::usize;
+}
+
+fun valid_sha1(context: *Sha1) bool {
+    ret context != nil && context.state == ACTIVE &&
+        valid_sha1_inner[sha1.State](?context.inner);
+}
+
+#[constant_time("soft")]
+fun valid_sha1_secret(context: *Sha1Secret) bool {
+    ret context != nil && context.state == ACTIVE &&
+        valid_sha1_inner[sha1.SecretState](?context.inner);
+}
+
+# activate an empty context
+pub fun sha1_init(context: *Sha1) contracts.Error {
+    if (context == nil)         { ret contracts.INVALID_INPUT; }
+    if (context.state != EMPTY) { ret contracts.INVALID_STATE; }
+    context.inner = sha1.make();
+    context.state = ACTIVE;
+    ret contracts.OK;
+}
+
+# activate an empty secret context
+pub fun sha1_secret_init(context: *Sha1Secret) contracts.Error {
+    if (context == nil)         { ret contracts.INVALID_INPUT; }
+    if (context.state != EMPTY) { ret contracts.INVALID_STATE; }
+    context.inner = sha1.secret_init();
+    context.state = ACTIVE;
+    ret contracts.OK;
+}
+
+# feed public input, up to `2^61 - 1` bytes in all. a refusal leaves the
+# context unchanged
+pub fun update_sha1(context: *Sha1, input: contracts.Bytes) contracts.Error {
+    if (context == nil)                     { ret contracts.INVALID_INPUT; }
+    if (!valid_sha1(context))               { ret contracts.INVALID_STATE; }
+    if (input.len > 0 && input.data == nil) { ret contracts.INVALID_INPUT; }
+    if (input.len::u64 > lift.SHA1_MAX_BYTES - context.inner.total) {
+        ret contracts.INVALID_INPUT;
+    }
+    sha1.update(?context.inner, input.data, input.len);
+    ret contracts.OK;
+}
+
+# feed secret input, up to `2^61 - 1` bytes in all. a refusal leaves the
+# context unchanged
+pub fun update_sha1_secret(context: *Sha1Secret,
+    input: contracts.SecretBytes) contracts.Error {
+    if (context == nil)                     { ret contracts.INVALID_INPUT; }
+    if (!valid_sha1_secret(context))        { ret contracts.INVALID_STATE; }
+    if (input.len > 0 && input.data == nil) { ret contracts.INVALID_INPUT; }
+    if (!lift.update_sha1_secret(?context.inner, input.data, input.len)) {
+        ret contracts.INVALID_INPUT;
+    }
+    ret contracts.OK;
+}
+
+# feed public input into a secret context, lifted block by block
+pub fun update_sha1_public(context: *Sha1Secret,
+    input: contracts.Bytes) contracts.Error {
+    if (context == nil)                     { ret contracts.INVALID_INPUT; }
+    if (!valid_sha1_secret(context))        { ret contracts.INVALID_STATE; }
+    if (input.len > 0 && input.data == nil) { ret contracts.INVALID_INPUT; }
+    if (!lift.update_sha1_public(?context.inner, input.data, input.len)) {
+        ret contracts.INVALID_INPUT;
+    }
+    ret contracts.OK;
+}
+
+# write the digest of the input so far without changing the context
+pub fun snapshot_sha1(context: *Sha1,
+    output: contracts.Buffer) contracts.Operation {
+    if (context == nil)                     { ret failed(contracts.INVALID_INPUT); }
+    if (!valid_sha1(context))               { ret failed(contracts.INVALID_STATE); }
+    if (output.capacity < SHA1_DIGEST_SIZE) { ret failed(contracts.OUTPUT_TOO_SMALL); }
+    if (output.data == nil)                 { ret failed(contracts.INVALID_INPUT); }
+    var copy: sha1.State = context.inner;
+    sha1.final(?copy, output.data);
+    ret contracts.Operation{error: contracts.OK, written: SHA1_DIGEST_SIZE};
+}
+
+# write the secret digest of the input so far without changing the context
+#[constant_time("soft")]
+pub fun snapshot_sha1_secret(context: *Sha1Secret,
+    output: contracts.SecretBuffer) contracts.Operation {
+    if (context == nil)                     { ret failed(contracts.INVALID_INPUT); }
+    if (!valid_sha1_secret(context))        { ret failed(contracts.INVALID_STATE); }
+    if (output.capacity < SHA1_DIGEST_SIZE) { ret failed(contracts.OUTPUT_TOO_SMALL); }
+    if (output.data == nil)                 { ret failed(contracts.INVALID_INPUT); }
+    var copy: sha1.SecretState = context.inner;
+    sha1.final_secret(?copy, output.data);
+    sha1.secret_dnit(?copy);
+    ret contracts.Operation{error: contracts.OK, written: SHA1_DIGEST_SIZE};
+}
+
+# write the digest and return the context to empty, on success only
+pub fun final_sha1(context: *Sha1,
+    output: contracts.Buffer) contracts.Operation {
+    val result: contracts.Operation = snapshot_sha1(context, output);
+    if (result.error != contracts.OK) { ret result; }
+    clear_sha1(?context.inner);
+    context.state = EMPTY;
+    ret result;
+}
+
+# write the secret digest, wipe the context and return it to empty, on
+# success only
+#[constant_time("soft")]
+pub fun final_sha1_secret(context: *Sha1Secret,
+    output: contracts.SecretBuffer) contracts.Operation {
+    val result: contracts.Operation = snapshot_sha1_secret(context, output);
+    if (result.error != contracts.OK) { ret result; }
+    sha1.secret_dnit(?context.inner);
+    context.state = EMPTY;
+    ret result;
+}
+
+# clear the context and return it to empty, idempotent
+pub fun sha1_dnit(context: *Sha1) contracts.Error {
+    if (context == nil) { ret contracts.INVALID_INPUT; }
+    val valid: bool = context.state == EMPTY || context.state == ACTIVE;
+    clear_sha1(?context.inner);
+    context.state = EMPTY;
+    if (!valid) { ret contracts.INVALID_STATE; }
+    ret contracts.OK;
+}
+
+# zeroize the secret context and return it to empty, idempotent
+pub fun sha1_secret_dnit(context: *Sha1Secret) contracts.Error {
+    if (context == nil) { ret contracts.INVALID_INPUT; }
+    val valid: bool = context.state == EMPTY || context.state == ACTIVE;
+    sha1.secret_dnit(?context.inner);
+    context.state = EMPTY;
+    if (!valid) { ret contracts.INVALID_STATE; }
+    ret contracts.OK;
 }

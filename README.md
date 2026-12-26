@@ -13,7 +13,8 @@ state machines belong in protocol repositories such as `mach-tls`.
 - `crypto.system.allocator` and `crypto.system.entropy` supply the operating
   system's locked secret allocators and its entropy source.
 - `crypto.hash` provides incremental SHA-256 and SHA-384 transcript hashing,
-  and BLAKE2b with keyed, salted, personalized and tree modes.
+  BLAKE2b with keyed, salted, personalized and tree modes, and SHA-1 for legacy
+  formats only.
 - `crypto.hmac` provides one-shot HMAC-SHA-256 and HMAC-SHA-384, with public or
   secret tags.
 - `crypto.hkdf` provides SHA-256 and SHA-384 extract and expand operations.
@@ -211,6 +212,25 @@ overlap the message because nothing is written until the tag is complete.
 The secret state, snapshot clones, lift buffers and temporary digests are
 explicitly zeroized, and the compression is checked constant-time at the
 secret instance.
+
+## SHA-1
+
+SHA-1 is broken and is here only to read and write existing formats that name
+it. Never use it for new integrity, signature or authentication purposes.
+
+`hash.Sha1` hashes public input under the transcript contract above:
+`empty_sha1`, `sha1_init`, `update_sha1`, `snapshot_sha1`, `final_sha1` and
+`sha1_dnit`. `hash.Sha1Secret` runs on a secret-typed state, for a legacy format
+that hashes a password or a key. It takes secret bytes through
+`update_sha1_secret` and public bytes, such as a salt, through
+`update_sha1_public`, in any order, and writes the digest to a
+`contracts.SecretBuffer`. Declassifying it is the caller's decision. Input is
+bounded to `2^61 - 1` bytes. A refused call leaves the context and the output
+unchanged.
+
+`crypto.hash.sha1` is the primitive under both. The secret state, snapshot
+clones, lift buffers, message schedule and working words are explicitly
+zeroized, and the compression is checked constant-time at the secret instance.
 
 ## HMAC and HKDF
 
