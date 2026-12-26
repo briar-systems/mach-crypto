@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""check that every wipe the source asks for is in the generated code
+
+a wipe is a `$zeroize`, a call of std's `ct.zeroize`, or a call of a function of
+this package named for wiping (`wipe`, `dnit`) that reaches one. mach lowers
+`$zeroize` to a kept fill, which mirl's IR marks `#[kept]` and no pass may remove
+(mach's doc/language/secrecy.md, "The zeroizing-write guarantee"). the mark stays
+on every store the fill becomes, inlined or not, so it can be followed down:
+
+  inventory  the source's wipes, as the front end's IR states them, are as many
+             in each module as assurance/zeroization.tsv says, and no module
+             has wipes the policy leaves out
+  optimizer  each of them, in each function that carries it and in each inlined
+             copy of that function, still has a kept store or a call behind it
+             in the optimized IR. assurance/unreachable.tsv lists the ones on a
+             path the target can never take
+  listing    each function's assembly stores at least the zero bytes that its
+             optimized IR does, and makes the same wiping calls
+
+source positions come from debug information, which changes the code mach emits.
+a profile without it is built a second time with it for the first two steps, and
+the wipes of the two builds have to agree function by function.
+"""
+
+import argparse
+import collections
+import concurrent.futures
+import fnmatch
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+POLICY = "assurance/zeroization.tsv"
+UNREACHABLE = "assurance/unreachable.tsv"
+LOCATED = "out/located"
+PROFILES = ("debug", "release")
+
+# std's wipes, and the names this package gives a function that wipes
+STD_WIPES = ("std.crypto.ct.zeroize", "std.crypto.ct.zeroize_plain")
+WIPE_NAME = re.compile(r"(^|_)(wipe|dnit)")
+
+
+class Problem(Exception):
+    """something this tool cannot read, which must never pass for a wipe"""
+
+
+# ---- mirl's text
+
+
+FUNCTION = re.compile(r'^(?:pub )?fun ("[^"]*"|[^\s(]+)\(')
+SOURCE = re.compile(r'^    file (f\d+) = "(.*)";')
+LOCATION = re.compile(r"^    loc (l\d+) = (f\d+):(\d+):(\d+);")
+SCOPE = re.compile(
+    r'^    (site|block) (s\d+) =(?: "([^"]*)")?(?: of \w+)?(?: at (l\d+))?(?: in (s\d+))?(?: from s\d+)?;'
+)
+PLACE = re.compile(r"(?: at (l\d+))?(?: in (s\d+))?(?: holds .*)?;$")
+CALL = re.compile(r'^(?:val .*? = )?call(?:\.\w+)*(?:\[.*\])? ("[^"]*"|[^\s(]+)\(')
+STORE = re.compile(r"^store(?:\[[^]]*\])?\([^,]*, (.*?)\)(?: at .*| in .*)?;$")
+FILL = re.compile(r"^mem\.fill(?:\[[^]]*\])?\([^,]*, 0(?:::i8)?, ")
+ZERO_VECTOR = re.compile(r"^vec\[(\d+), i(\d+)\]\{0(?:, 0)*\}$")
+ZERO_WORD = re.compile(r"^0::i(\d+)$")
+ZERO_BUILD = re.compile(r"^val (_\d+): vec\[(\d+), i(\d+)\] = vbuild\S* i\d+\]\]\(0(?:, 0)*\)")
+
+
+class Body:
+    """one function's wipes
+
+    kept:   bytes its kept stores write
+    zeros:  bytes all its stores of a constant zero write
+    fills:  how many kept fills it holds
+    calls:  every function it calls, by name, with how often
+    marks:  the calls and kept writes, each a callee (none for a write) and the
+            inlined copies it stands in from the innermost out, each a copy and
+            the source position within it. the function itself is copy None
+    copies: every inlined copy some instruction stands in, with the function copied
+    """
+
+    def __init__(self):
+        self.kept = 0
+        self.zeros = 0
+        self.fills = 0
+        self.calls = collections.Counter()
+        self.marks = []
+        self.copies = {}
+
+
+def zero_bytes(value, built):
+    if value in built:
+        return built[value]
+    if match := ZERO_VECTOR.match(value):
+        return int(match[1]) * int(match[2]) // 8
+    if match := ZERO_WORD.match(value):
+        return int(match[1]) // 8
+    return 0
+
+
+def read_ir(path):
+    files, places, scopes, bodies = {}, {}, {}, {}
+    body = None
+    kept = False
+    with open(path) as text:
+        for line in text:
+            if body is None:
+                if match := FUNCTION.match(line):
+                    body = bodies.setdefault(match[1].strip('"'), Body())
+                    built = {}
+                elif match := LOCATION.match(line):
+                    places[match[1]] = (files[match[2]], int(match[3]), int(match[4]))
+                elif match := SCOPE.match(line):
+                    scopes[match[2]] = (match[1], match[3], match[4], match[5])
+                elif match := SOURCE.match(line):
+                    files[match[1]] = match[2]
+                continue
+            if line == "}\n":
+                body = None
+                continue
+
+            line = line.strip()
+            if line.startswith("#["):
+                kept = kept or line == "#[kept]"
+                continue
+            call = CALL.match(line)
+            callee = call[1].strip('"') if call else None
+            if call:
+                body.calls[callee] += 1
+            elif match := STORE.match(line):
+                size = zero_bytes(match[1], built)
+                body.zeros += size
+                if kept:
+                    if not size:
+                        raise Problem(f"{path}: a kept store of something but zero: {line}")
+                    body.kept += size
+            elif match := ZERO_BUILD.match(line):
+                built[match[1]] = int(match[2]) * int(match[3]) // 8
+            elif kept:
+                if not FILL.match(line):
+                    raise Problem(f"{path}: a kept write of no known form: {line}")
+                body.fills += 1
+
+            # walk out of the inlined copies the instruction stands in
+            place = PLACE.search(line)
+            if place and not line.startswith("bind "):
+                at, scope, chain = places.get(place[1]), place[2], []
+                while scope:
+                    kind, name, caller, outer = scopes[scope]
+                    if kind == "site":
+                        body.copies[scope] = name
+                        chain.append((scope, at))
+                        at = places.get(caller)
+                    scope = outer
+                chain.append((None, at))
+                if kept or call:
+                    body.marks.append((callee, chain))
+            elif kept:
+                raise Problem(f"{path}: a kept write that cannot be placed: {line}")
+            kept = False
+    return bodies
+
+
+# ---- masc's listings
+
+
+X86_WIDTH = {"zmmword": 64, "ymmword": 32, "xmmword": 16, "qword": 8, "dword": 4, "word": 2, "byte": 1}
+X86_REGISTER = re.compile(r"^(?:[xyz]mm\d+|r[a-z0-9]+|e[a-z]{2}|[a-d][xlh]|[sd]il?|[sb]pl?)$")
+A64_WIDTH = {"q": 16, "d": 8, "x": 8, "s": 4, "w": 4, "h": 2, "b": 1}
+RISCV_WIDTH = {"sb": 1, "sh": 2, "sw": 4, "swsp": 4, "sd": 8, "sdsp": 8}
+
+
+def x86_whole(register):
+    """the register a view of it names"""
+    if match := re.match(r"^[xyz](mm\d+)$", register):
+        return match[1]
+    if match := re.match(r"^(r\d+)[dwb]?$", register):
+        return match[1]
+    register = register[1:] if len(register) == 3 and register[0] in "re" else register
+    return register[0] + "x" if register[-1] in "lh" and len(register) == 2 else register.removesuffix("l")
+
+
+def x86_step(op, args, zero):
+    """the zero bytes an instruction stores, after which `zero` holds the registers left zero"""
+    known = lambda name: name == "0" or (X86_REGISTER.match(name) and x86_whole(name) in zero)
+    if op.startswith(("mov", "vmov")) and (match := re.match(r"^(\w+) ptr \[", args[0])):
+        return X86_WIDTH[match[1]] if known(args[1]) else 0
+    if X86_REGISTER.match(args[0]) and op not in ("cmp", "test", "push", "call", "jmp"):
+        cleared = op in ("xor", "xorps", "pxor", "vpxor", "vxorps") and args[-1] == args[-2]
+        # a shuffle's last operand picks lanes, and an unpack reads its destination too
+        sources = args[:2] if op.startswith("punpck") else args[1:2]
+        moved = op.startswith(("mov", "vmov", "pshuf", "punpck")) and all(map(known, sources))
+        (zero.add if cleared or moved else zero.discard)(x86_whole(args[0]))
+    return 0
+
+
+def a64_step(op, args, zero):
+    whole = lambda name: re.sub(r"^w(?=\d)", "x", re.sub(r"^[qdshbv](\d+).*", r"v\1", name))
+    known = lambda name: name in ("wzr", "xzr", "#0") or whole(name) in zero
+    if op in ("str", "stur", "stp", "stnp", "strb", "sturb", "strh", "sturh"):
+        stored = args[:2] if op in ("stp", "stnp") else args[:1]
+        width = {"b": 1, "h": 2}.get(op[-1]) if op[-1] in "bh" else A64_WIDTH[stored[0][0]]
+        return sum(width for name in stored if known(name))
+    if op in ("cmp", "cmn", "tst", "ccmp", "bl", "b", "cbz", "cbnz", "tbz", "tbnz", "st1") or op.startswith("b."):
+        return 0
+    cleared = op in ("mov", "movi", "fmov", "dup") and len(args) == 2 and known(args[1])
+    (zero.add if cleared else zero.discard)(whole(args[0]))
+    if op in ("ldp", "ldnp"):
+        zero.discard(whole(args[1]))
+    return 0
+
+
+def riscv_step(op, args, zero):
+    known = lambda name: name == "zero" or name in zero
+    op = op.removeprefix("c.")
+    if op in RISCV_WIDTH:
+        return RISCV_WIDTH[op] if known(args[0]) else 0
+    if op.startswith(("b", "j", "call", "tail")):
+        return 0
+    cleared = (op == "li" and args[1] == "0") or (op == "mv" and known(args[1]))
+    (zero.add if cleared else zero.discard)(args[0])
+    return 0
+
+
+# how to read each architecture's listing, none where mach writes none
+LISTINGS = {
+    "x86_64": (x86_step, ("call", "jmp")),
+    "aarch64": (a64_step, ("bl", "b")),
+    "riscv64": (riscv_step, ("call", "tail")),
+    "riscv32": (riscv_step, ("call", "tail")),
+    "wasm32": None,
+}
+# an operation and its operands, past an encoding choice such as `{disp32}`
+INSTRUCTION = re.compile(r"^\t(?:\{\w+\} )?([a-z]\S*) (.+)$")
+LABEL = re.compile(r'^("[^"]*"|[A-Za-z_][^\s"]*):$')
+
+
+def read_listing(path, arch):
+    """each function's zero bytes stored and its calls, by its name in the listing"""
+    step, calls = LISTINGS[arch]
+    functions = {}
+    current = zero = None
+    with open(path) as text:
+        for line in text:
+            if match := LABEL.match(line):
+                name = match[1].strip('"')
+                if not name.startswith("Ltmp"):
+                    current = functions[name] = Body()
+                    zero = set()
+                continue
+            match = INSTRUCTION.match(line)
+            if current is None or not match:
+                continue
+            op, rest = match.groups()
+            args = [part.strip("{} ") for part in rest.split(", ")]
+            if op in calls:
+                current.calls[args[0].lstrip("#").strip('"')] += 1
+            else:
+                current.zeros += step(op, args, zero)
+    return functions
+
+
+# ---- the checks
+
+
+def package_wipes(front):
+    """the functions named for wiping that reach a wipe, std's among them"""
+    calls, kept = collections.defaultdict(set), set(STD_WIPES)
+    for bodies in front.values():
+        for name, body in bodies.items():
+            calls[name].update(body.calls)
+            if body.fills or body.kept:
+                kept.add(name)
+    reach = set(kept)
+    while grown := {name for name, callees in calls.items() if name not in reach and callees & reach}:
+        reach |= grown
+
+    wipes = set(STD_WIPES)
+    blind = []
+    for name in calls:
+        last = name.split("$")[0].rsplit(".", 1)[-1]
+        if not name.startswith("crypto.") or not WIPE_NAME.search(last):
+            continue
+        if name in reach:
+            wipes.add(name)
+        elif last.startswith("wipe"):
+            blind.append(name)
+    return wipes, sorted(blind)
+
+
+def sites(bodies, wipes, copy=None):
+    """the source positions of a body's wipes, within the function or a copy inlined in it"""
+    return {
+        place
+        for callee, chain in bodies.marks
+        if callee is None or callee in wipes
+        for scope, place in chain
+        if scope == copy and place
+    }
+
+
+def module_of(name):
+    return name.removesuffix(".mirl")
+
+
+def read_tree(tree, view):
+    base = f"{tree}/{view}/crypto"
+    found = {}
+    for directory, _, names in os.walk(f"{base}/crypto"):
+        for name in names:
+            path = os.path.join(directory, name)
+            found[module_of(os.path.relpath(path, base))] = read_ir(path)
+    if not found:
+        raise Problem(f"no {view} text under {tree}")
+    return found
+
+
+def expected_wipes(field, arch):
+    """`4` is every architecture's count, `2,aarch64=5` gives one its own"""
+    default, *own = field.split(",")
+    return int(dict(item.split("=") for item in own).get(arch, default))
+
+
+def check(target, arch, profile, shipped, located, policy, unreachable):
+    """the findings of one build and a row of evidence for each module with wipes"""
+    findings, rows = [], []
+    front, placed = read_tree(located, "ir"), read_tree(located, "ir-opt")
+    final = placed if shipped == located else read_tree(shipped, "ir-opt")
+    wipes, blind = package_wipes(front)
+    findings += [f"{name} is named for a wipe and makes none the compiler keeps" for name in blind]
+
+    # inventory
+    source = {}
+    for bodies in front.values():
+        for name, body in bodies.items():
+            source.setdefault(name, set()).update(sites(body, wipes))
+    counts = collections.Counter()
+    for path, _, _ in set().union(*source.values()):
+        if path.startswith("src/"):
+            counts["crypto/" + path.removeprefix("src/").removesuffix(".mach")] += 1
+    for module in sorted(set(counts) | set(policy)):
+        if module not in policy:
+            findings.append(f"{module} has {counts[module]} wipes and no row in {POLICY}")
+        elif counts[module] != (want := expected_wipes(policy[module]["wipes"], arch)):
+            findings.append(f"{module} asks for {counts[module]} wipes in its source, not {want} as {POLICY} says")
+
+    # optimizer
+    lost = collections.defaultdict(set)
+    for bodies in placed.values():
+        for name, body in bodies.items():
+            for copy, function in [(None, name), *body.copies.items()]:
+                for place in source.get(function, set()) - sites(body, wipes, copy):
+                    lost[function].add(place)
+    called = {callee for bodies in front.values() for body in bodies.values() for callee in body.calls}
+    compiled = {name for bodies in placed.values() for name in bodies}
+    seen = set()
+    for bodies in placed.values():
+        for body in bodies.values():
+            for _, chain in body.marks:
+                seen.update(place for _, place in chain)
+    for name, places in source.items():
+        # a function nothing calls or exports is never compiled, so it leaves nothing to wipe
+        if name in called or name in compiled:
+            lost[name] |= places - seen
+    allowed = {
+        row["function"]: int(row["wipes"])
+        for row in unreachable
+        if fnmatch.fnmatch(profile, row["profile"]) and arch in row["arch"].split(",")
+    }
+    for name in sorted(set(allowed) | {name for name, places in lost.items() if places}):
+        if len(lost[name]) != allowed.get(name, 0):
+            at = ", ".join(f"{path}:{line}" for path, line, _ in sorted(lost[name])) or "none"
+            findings.append(
+                f"{name} lost {len(lost[name])} wipes to the optimizer, not {allowed.get(name, 0)} "
+                f"as {UNREACHABLE} says: {at}"
+            )
+
+    for module in sorted(final):
+        zeros = listed = made = 0
+        reads_listing = LISTINGS[arch] and policy.get(module, {}).get("assembly_required", "yes") == "yes"
+        listing = read_listing(f"{shipped}/asm/crypto/{module}.masc", arch) if reads_listing else {}
+        for name in sorted(set(final[module]) | set(placed[module])):
+            body, twin = (tree[module].get(name, Body()) for tree in (final, placed))
+            calls = {callee: count for callee, count in body.calls.items() if callee in wipes}
+
+            # the build with source positions wipes what this one does
+            if (body.kept, calls) != (twin.kept, {c: n for c, n in twin.calls.items() if c in wipes}):
+                findings.append(f"{name} wipes differently once it is built with debug information")
+            zeros += body.kept
+            made += sum(calls.values())
+            if not reads_listing or not (body.kept or calls):
+                continue
+
+            # listing. darwin and 32-bit windows put an underscore before each name
+            code = listing.get(name) or listing.get("_" + name)
+            if code is None:
+                findings.append(f"{name} wipes and is not in the listing of {module}")
+                continue
+            listed += code.zeros
+            if code.zeros < body.zeros:
+                findings.append(f"{name} stores {code.zeros} zero bytes in its listing and {body.zeros} in its IR")
+            for callee, count in calls.items():
+                if (there := code.calls[callee] + code.calls["_" + callee]) < count:
+                    findings.append(f"{name} calls {callee} {there} times in its listing and {count} in its IR")
+        if module in policy:
+            rows.append((target, profile, module, policy[module]["algorithm"], counts[module], zeros, made,
+                listed if reads_listing else "-"))
+    return findings, rows
+
+
+# ---- the command
+
+
+def table(path):
+    with open(os.path.join(ROOT, path)) as text:
+        header, *rows = [line.rstrip("\n").split("\t") for line in text]
+    if short := [row for row in rows if len(row) != len(header)]:
+        raise Problem(f"{path}: a row without every column: {short[0]}")
+    return [dict(zip(header, row)) for row in rows]
+
+
+def build(target, arch, profile, *options):
+    command = ["mach", "build", ".", "-t", target, "-p", profile, "--emit", "ir", "--emit", "ir-opt", *options]
+    if LISTINGS[arch]:
+        command += ["--emit", "asm"]
+    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    if done.returncode:
+        raise Problem(f"the build failed: {' '.join(command)}\n{done.stdout}{done.stderr}")
+
+
+def has_positions(tree):
+    """whether a build carries debug information, by the first module's text"""
+    with open(f"{tree}/ir/crypto/crypto/secret.mirl") as text:
+        return any(line == "debug {\n" for line in text)
+
+
+def inspect(job):
+    target, arch, profile, built, policy, unreachable = job
+    shipped, located = f"out/{target}/{profile}", f"{LOCATED}/{target}/{profile}"
+    try:
+        if not built:
+            build(target, arch, profile)
+        if has_positions(shipped):
+            return check(target, arch, profile, shipped, shipped, policy, unreachable)
+        build(target, arch, profile, "--debug", "-w", located)
+        return check(target, arch, profile, shipped, located, policy, unreachable)
+    except (Problem, OSError, KeyError) as failure:
+        return [f"{type(failure).__name__}: {failure}"], []
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("target", nargs="*", help="manifest targets to check (default: all)")
+    parser.add_argument("--built", action="store_true", help="check the build under out/ and do not make it")
+    parser.add_argument("--report", help="write a row of evidence for each target, profile and module here")
+    options = parser.parse_args()
+
+    os.chdir(ROOT)
+    with open("mach.toml", "rb") as text:
+        arches = {name: entry["arch"] for name, entry in tomllib.load(text)["target"].items()}
+    if unknown := [name for name in options.target if name not in arches]:
+        sys.exit(f"wipes: no such target in mach.toml: {unknown[0]}")
+    policy, unreachable = {row["module"]: row for row in table(POLICY)}, table(UNREACHABLE)
+    jobs = [
+        (target, arches[target], profile, options.built, policy, unreachable)
+        for target in options.target or arches
+        for profile in PROFILES
+    ]
+
+    failed, evidence = 0, []
+    try:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(6, os.cpu_count())) as pool:
+            for (target, _, profile, *_), (findings, rows) in zip(jobs, pool.map(inspect, jobs)):
+                failed += len(findings)
+                evidence += rows
+                for finding in findings:
+                    print(f"wipes: {target} {profile}: {finding}", file=sys.stderr)
+                if not findings:
+                    asked, stored = sum(row[4] for row in rows), sum(row[5] for row in rows)
+                    print(f"wipes: {target} {profile}: {asked} wipes in {len(rows)} modules, {stored} bytes stored")
+    finally:
+        shutil.rmtree(LOCATED, ignore_errors=True)
+    if failed:
+        sys.exit(f"wipes: {failed} findings")
+    if options.report:
+        with open(options.report, "w") as text:
+            print("target", "profile", "module", "algorithm", "wipes", "kept_bytes", "wipe_calls", "listing_zero_bytes",
+                sep="\t", file=text)
+            for row in evidence:
+                print(*row, sep="\t", file=text)
+
+
+if __name__ == "__main__":
+    main()

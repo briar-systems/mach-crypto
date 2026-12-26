@@ -18,7 +18,7 @@ die() {
 # the logs are removed on exit, so a failure prints its non-passing tests and log tail first
 report_failed_tests() {
     local log=$1
-    grep '"event":"test"' "$log" | grep -v '"kind":"pass"' >&2 || true
+    grep '"record":"test"' "$log" | grep -v '"outcome":"pass"' >&2 || true
     tail -n 20 -- "$log" >&2
 }
 
@@ -34,9 +34,22 @@ sha256_file() {
     sha256sum "$1" | awk '{print $1}'
 }
 
-# the committed gitlinks under dep/ are the dependency pins; there is no lock file
+# the manifest pins each dependency by commit. dep/ holds what the pins realize and is not
+# tracked, so `mach dep verify` is what holds it to them
 dependency_pins_hash() {
-    git -C "$root" ls-tree HEAD -- dep .gitmodules | sha256sum | cut -d ' ' -f 1
+    local pins
+    pins=$(awk '/^\[/ { inside = /^\[dep\./ } inside && NF' "$root/mach.toml")
+    [[ "$pins" == *pin* ]] || die "mach.toml pins no dependency"
+    printf '%s\n' "$pins" | sha256sum | cut -d ' ' -f 1
+}
+
+verify_dependencies() {
+    local project algorithm
+    while IFS=$'\t' read -r project algorithm; do
+        [[ "$project" == project ]] && continue
+        (cd "$root" && mach dep verify "$project" --quiet) >&2 </dev/null || \
+            die "the realized dependencies of $project are not what its manifest pins"
+    done < "$root/assurance/projects.tsv"
 }
 
 metadata_value() {
@@ -56,8 +69,10 @@ manifest_hash() {
             assurance/algorithms.tsv \
             assurance/projects.tsv \
             assurance/tests.tsv \
+            assurance/unreachable.tsv \
             assurance/zeroization.tsv \
-            tools/assurance
+            tools/assurance \
+            tools/wipes
     ) | sha256sum | awk '{print $1}'
 }
 
@@ -70,6 +85,7 @@ check_prerequisites() {
     require_command grep
     require_command mach
     require_command mktemp
+    require_command python3
     require_command realpath
     require_command sha256sum
     require_command sort
@@ -79,7 +95,9 @@ check_prerequisites() {
     require_file "$root/assurance/algorithms.tsv"
     require_file "$root/assurance/projects.tsv"
     require_file "$root/assurance/tests.tsv"
+    require_file "$root/assurance/unreachable.tsv"
     require_file "$root/assurance/zeroization.tsv"
+    require_file "$root/tools/wipes"
 }
 
 assert_clean_source() {
@@ -94,6 +112,7 @@ resolve_dependencies() {
             die "dependency resolution failed for $project; run 'mach dep pull $project' for details"
     done < "$root/assurance/projects.tsv"
     tree_is_clean || die "dependency resolution changed the source tree; commit the refreshed pins before producing release evidence"
+    verify_dependencies
 }
 
 assert_no_redundant_aliases() {
@@ -104,19 +123,27 @@ assert_no_redundant_aliases() {
     [[ -z "$findings" ]] || die "redundant same-name use aliases remain:\n$findings"
 }
 
+# a count from the test run's closing record
+run_count() {
+    printf '%s\n' "$1" | sed -n "s/.*\"$2\":\([0-9][0-9]*\).*/\1/p"
+}
+
 validate_test_log() {
     local log=$1
     local expected=$2
-    local summary failed total
-    summary=$(grep '"event":"summary"' "$log" | tail -n 1 || true)
-    [[ -n "$summary" ]] || die "test log has no summary: $log"
-    failed=$(printf '%s\n' "$summary" | sed -n 's/.*"failed":\([0-9][0-9]*\).*/\1/p')
-    total=$(printf '%s\n' "$summary" | sed -n 's/.*"total":\([0-9][0-9]*\).*/\1/p')
+    local end failed passed total
+    end=$(grep '"record":"run_end"' "$log" || true)
+    [[ -n "$end" && "$end" != *$'\n'* ]] || die "test log does not hold one finished run: $log"
+    failed=$(run_count "$end" failed)
+    passed=$(run_count "$end" passed)
+    total=$(run_count "$end" total)
     [[ "$failed" == 0 ]] || die "test log reports failures: $log"
+    # a skipped test is no evidence, so what counts is what passed
     if [[ "$expected" == one ]]; then
         [[ "$total" == 1 ]] || die "filtered evidence test did not select exactly one test: $log"
+        [[ "$passed" == 1 ]] || die "filtered evidence test was skipped on this host: $log"
     else
-        [[ -n "$total" && "$total" -gt 0 ]] || die "test project did not execute tests: $log"
+        [[ -n "$passed" && "$passed" -gt 0 ]] || die "test project did not execute tests: $log"
     fi
 }
 
@@ -154,7 +181,7 @@ run_functional_tests() {
             relative="logs/tests/functional/${algorithm}-${profile}.ndjson"
             log="$stage/$relative"
             mkdir -p "$(dirname -- "$log")"
-            if ! (cd "$root" && mach test "$project" "${selection[@]}" --profile "$profile" --format json) > "$log" 2>&1; then
+            if ! (cd "$root" && mach test "$project" "${selection[@]}" --profile "$profile" --report json) > "$log" 2>&1; then
                 report_failed_tests "$log"
                 die "functional test failed for $project $profile"
             fi
@@ -179,7 +206,7 @@ run_independent_tests() {
             log="$stage/$relative"
             mkdir -p "$(dirname -- "$log")"
             if ! (cd "$root" && mach test "$project" "${selection[@]}" --profile "$profile" \
-                --filter "$filter" --format json) > "$log" 2>&1; then
+                --filter "$filter" --report json) > "$log" 2>&1; then
                 report_failed_tests "$log"
                 die "$category test failed for $project $profile: $filter"
             fi
@@ -228,7 +255,7 @@ require_generated_tree() {
     local target=$2
     local profile=$3
     local base directory kind
-    local -a kinds=(ir obj)
+    local -a kinds=(ir ir-opt obj)
     lists_assembly "$target" && kinds+=(asm)
     base=$(project_output "$project")
     directory="$base/$target/$profile"
@@ -249,7 +276,7 @@ run_build_pass() {
         [[ "$project" == project ]] && continue
         for profile in "${profiles[@]}"; do
             for target in "${targets[@]}"; do
-                emit=(--emit ir)
+                emit=(--emit ir --emit ir-opt)
                 lists_assembly "$target" && emit+=(--emit asm)
                 relative="logs/build/${pass}-${algorithm}-${target}-${profile}.log"
                 log="$stage/$relative"
@@ -313,42 +340,30 @@ record_positive_leakage_evidence() {
     done < "$root/assurance/algorithms.tsv"
 }
 
+# tools/wipes follows every wipe from the source into the build of the last pass, and
+# reports a row for each module it found all of them in
 inspect_zeroization() {
-    local algorithm module assembly_required target profile ir asm ir_calls asm_calls
-    local relative_ir relative_asm destination hash
-    while IFS=$'\t' read -r algorithm module assembly_required; do
-        [[ "$algorithm" == algorithm ]] && continue
-        for target in "${targets[@]}"; do
-            for profile in "${profiles[@]}"; do
-                ir="$root/out/$target/$profile/ir/$module.ir"
-                require_file "$ir"
-                ir_calls=$(grep -cE '^[[:space:]]*call std\.crypto\.ct\.zeroize\(' "$ir" || true)
-                [[ "$ir_calls" -gt 0 ]] || die "zeroization call is absent from ${ir#"$root"/}"
-                relative_ir="generated/$target/$profile/$module.ir"
-                destination="$stage/$relative_ir"
-                mkdir -p "$(dirname -- "$destination")"
-                cp "$ir" "$destination"
-                hash=$(sha256_file "$destination")
-                record_result zeroization . "$algorithm" \
-                    "generated IR retains $ir_calls explicit zeroization call(s)" \
-                    "$target" "$profile" "$relative_ir" "$hash"
-            done
-            if [[ "$assembly_required" == yes ]] && lists_assembly "$target"; then
-                asm="$root/out/$target/release/asm/$module.s"
-                require_file "$asm"
-                asm_calls=$(grep -c 'std\.crypto\.ct\.zeroize' "$asm" || true)
-                [[ "$asm_calls" -gt 0 ]] || die "zeroization is absent from ${asm#"$root"/}"
-                relative_asm="generated/$target/release/$module.s"
-                destination="$stage/$relative_asm"
-                mkdir -p "$(dirname -- "$destination")"
-                cp "$asm" "$destination"
-                hash=$(sha256_file "$destination")
-                record_result zeroization . "$algorithm" \
-                    "release assembly retains $asm_calls zeroization reference(s)" \
-                    "$target" release "$relative_asm" "$hash"
+    local report="$stage/wipes.tsv"
+    local target profile module algorithm wipes kept calls listed view extension from relative hash
+    (cd "$root" && tools/wipes --built --report "$report") >&2 || die "a wipe is missing from the generated code"
+    while IFS=$'\t' read -r target profile module algorithm wipes kept calls listed; do
+        [[ "$target" == target ]] && continue
+        for view in ir-opt asm; do
+            extension=mirl
+            if [[ "$view" == asm ]]; then
+                [[ "$listed" == - ]] && continue
+                extension=masc
             fi
+            from="$root/out/$target/$profile/$view/crypto/$module.$extension"
+            require_file "$from"
+            relative="generated/$target/$profile/$view/$module.$extension"
+            mkdir -p "$(dirname -- "$stage/$relative")"
+            cp "$from" "$stage/$relative"
+            hash=$(sha256_file "$stage/$relative")
+            record_result zeroization . "$algorithm" "$module keeps its $wipes wipes in $view" \
+                "$target" "$profile" "$relative" "$hash"
         done
-    done < "$root/assurance/zeroization.tsv"
+    done < "$report"
 }
 
 assert_complete_results() {
@@ -491,6 +506,7 @@ verify_gate() {
     require_file "$evidence/results.tsv"
     require_file "$evidence/state.tsv"
     require_file "$evidence/artifacts.tsv"
+    require_file "$evidence/wipes.tsv"
     require_file "$evidence/evidence.sha256"
     metadata="$evidence/metadata.tsv"
 
@@ -508,6 +524,7 @@ verify_gate() {
     [[ "$(sha256_file "$compiler_path")" == "$expected" ]] || die "evidence compiler does not match the active compiler"
     expected=$(metadata_value "$metadata" dependency_pins_sha256)
     [[ "$(dependency_pins_hash)" == "$expected" ]] || die "evidence dependency pins are stale"
+    verify_dependencies
     expected=$(metadata_value "$metadata" evidence_manifest_sha256)
     [[ "$(manifest_hash)" == "$expected" ]] || die "evidence policy or gate is stale"
 
