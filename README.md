@@ -18,6 +18,7 @@ state machines belong in protocol repositories such as `mach-tls`.
 - `crypto.hmac` provides one-shot HMAC-SHA-256 and HMAC-SHA-384, with public or
   secret tags.
 - `crypto.hkdf` provides SHA-256 and SHA-384 extract and expand operations.
+- `crypto.pbkdf2` derives keys from passwords with PBKDF2-HMAC-SHA-256.
 - `crypto.aead.aes_gcm` provides AES-128-GCM and AES-256-GCM record protection.
 - `crypto.cipher.aes` provides the AES-128 and AES-256 block cipher under one
   expanded key.
@@ -261,6 +262,23 @@ Every validation failure returns `written = 0` without changing output. Public
 buffers cannot alias nonempty secret buffers under Mach's secret-welded pointer
 types. Internal SHA-2 state, schedules, HMAC pads, intermediate tags,
 pseudorandom key snapshots, and expansion blocks are explicitly zeroized.
+
+## PBKDF2
+
+`pbkdf2.derive_sha256` derives a secret key from a secret password, a public
+salt and a public iteration count, following RFC 8018. It takes the requested
+length apart from the output, whose capacity must cover it, and writes exactly
+that many bytes. An empty password and an empty salt are valid. The password's
+HMAC state is keyed once and copied for every iteration.
+
+A zero iteration count, a zero length and a length past `SHA256_MAX_OUTPUT`,
+which is `2^32 - 1` blocks of 32 bytes, are refused. Every refusal returns
+`written = 0` without changing output. Output may overlap the password. The
+module sets no minimum count, since a caller that reads an old file has to use
+the file's, so a new design picks its own from current guidance.
+
+The keyed HMAC state, its copies, and every intermediate block are secret-typed
+and explicitly zeroized.
 
 ## AES-GCM
 
