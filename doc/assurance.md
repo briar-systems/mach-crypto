@@ -17,8 +17,8 @@ The gate first resolves the dependencies of the package and of every project it
 tests, so it runs from a fresh clone or worktree, and has `mach dep verify` hold
 what is under `dep/` to the commits `mach.toml` pins. The command fails unless
 every required command, manifest, dependency, test, target, profile, and
-generated artifact is present. It publishes only a complete run. Partial work remains in a temporary directory and is removed on
-exit.
+generated artifact is present. It publishes only a complete run. Partial work
+remains in a temporary directory and is removed on exit.
 
 Successful evidence is written to an immutable timestamped directory below
 `out/assurance/`. `out/assurance/current` points to the latest complete run.
@@ -100,7 +100,7 @@ of a target, so a lost store no larger than that could hide there. The check
 covers the wipes of memory that the language guarantees, not registers.
 
 `tools/wipes linux-x86_64` checks one target by itself in a few seconds, and
-`tools/wipes` every target.
+`tools/wipes` every target. CI runs the first, and `tools/test-selection`.
 
 ## Test selection
 
@@ -143,8 +143,7 @@ tools/assurance verify
 
 Verification fails closed when the working tree is dirty, `HEAD` differs, the
 compiler binary changes, the dependency pins change or `dep/` differs from them,
-policy changes, an evidence file
-changes, a required status is not `PASS`, review state is conflated with
+policy changes, an evidence file changes, a required status is not `PASS`, review state is conflated with
 availability, or a live generated artifact is missing or has a different size
 or hash.
 

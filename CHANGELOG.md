@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Ed25519 signing left both halves of its reduced secret nonce on the stack in release builds, where whoever can read that memory can work out the private key (#247). The ring that Ed25519, P-256, P-384 and P-521 share cleared its scratch with an ordinary loop, which the compiler removes once the memory is dead. It uses `$zeroize` now, which stays.
+- `tools/assurance` and `tools/test-selection` work with mach 8 again (#247). The first follows every wipe into the generated code of each target through the new `tools/wipes`, which CI runs too.
+
 ## [0.31.3] - 2026-12-26
 
 ### Added

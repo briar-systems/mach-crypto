@@ -65,6 +65,11 @@ jobs:
       - run: mach dep pull .
       - if: strategy.job-index == 0
         run: mach fmt --check .
+      # every declared test is one that runs, and every wipe is still in the code
+      - if: strategy.job-index == 0 && runner.os == 'Linux'
+        run: |
+          tools/test-selection
+          tools/wipes linux-x86_64
       - run: mach test . --all -p "$PROFILE"
 
   gate:
