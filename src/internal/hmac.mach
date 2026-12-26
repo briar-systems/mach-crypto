@@ -1,4 +1,9 @@
 # streaming hmac over secret-state sha-2
+#
+# `init` absorbs the key pads into the inner and the outer hash state and keeps
+# neither pad, so a context that has seen no message is a keyed state. `clone`
+# copies it, which lets a caller that computes many tags under one key, such as
+# pbkdf2, hash the pads once instead of once a tag
 
 use crypto.contracts;
 use crypto.hash.sha256;
@@ -10,23 +15,33 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 
+# one hmac-sha-256 computation, welded since both hash states are keyed
+# ---
+# inner:  the hash of the inner pad and the message so far
+# outer:  the hash of the outer pad, to which `final256` adds the inner digest
+# active: whether the context is keyed
 pub rec Context256 {
-    inner:     sha256.SecretState;
-    outer_pad: [64]^u8;
-    active:    bool;
+    inner:  sha256.SecretState;
+    outer:  sha256.SecretState;
+    active: bool;
 }
 
+# one hmac-sha-384 computation, welded since both hash states are keyed
+# ---
+# inner:  the hash of the inner pad and the message so far
+# outer:  the hash of the outer pad, to which `final384` adds the inner digest
+# active: whether the context is keyed
 pub rec Context384 {
-    inner:     sha512.SecretState384;
-    outer_pad: [128]^u8;
-    active:    bool;
+    inner:  sha512.SecretState384;
+    outer:  sha512.SecretState384;
+    active: bool;
 }
 
 #[constant_time("soft")]
 pub fun dnit256(context: *Context256) {
     if (context == nil) { ret; }
     sha256.secret_dnit(?context.inner);
-    ct.zeroize(?context.outer_pad[0], sha256.BLOCK_SIZE);
+    sha256.secret_dnit(?context.outer);
     context.active = false;
 }
 
@@ -34,15 +49,15 @@ pub fun dnit256(context: *Context256) {
 pub fun dnit384(context: *Context384) {
     if (context == nil) { ret; }
     sha512.secret384_dnit(?context.inner);
-    ct.zeroize(?context.outer_pad[0], sha512.BLOCK_SIZE);
+    sha512.secret384_dnit(?context.outer);
     context.active = false;
 }
 
 #[constant_time("soft")]
 pub fun init256(context: *Context256, key: contracts.SecretBytes) contracts.Error {
     if (context == nil) { ret contracts.INVALID_INPUT; }
-    context.inner = sha256.secret_init();
-    ct.zeroize(?context.outer_pad[0], sha256.BLOCK_SIZE);
+    context.inner  = sha256.secret_init();
+    context.outer  = sha256.secret_init();
     context.active = false;
     if (key.len != 0 && key.data == nil) {
         dnit256(context);
@@ -51,9 +66,11 @@ pub fun init256(context: *Context256, key: contracts.SecretBytes) contracts.Erro
 
     var key_block:  [64]^u8;
     var inner_pad:  [64]^u8;
+    var outer_pad:  [64]^u8;
     var key_digest: [32]^u8;
     ct.zeroize(?key_block[0], sha256.BLOCK_SIZE);
     ct.zeroize(?inner_pad[0], sha256.BLOCK_SIZE);
+    ct.zeroize(?outer_pad[0], sha256.BLOCK_SIZE);
     ct.zeroize(?key_digest[0], sha256.DIGEST_SIZE);
 
     if (key.len > sha256.BLOCK_SIZE) {
@@ -63,6 +80,7 @@ pub fun init256(context: *Context256, key: contracts.SecretBytes) contracts.Erro
             sha256.secret_dnit(?key_state);
             ct.zeroize(?key_block[0], sha256.BLOCK_SIZE);
             ct.zeroize(?inner_pad[0], sha256.BLOCK_SIZE);
+            ct.zeroize(?outer_pad[0], sha256.BLOCK_SIZE);
             ct.zeroize(?key_digest[0], sha256.DIGEST_SIZE);
             dnit256(context);
             ret contracts.INVALID_KEY;
@@ -85,19 +103,22 @@ pub fun init256(context: *Context256, key: contracts.SecretBytes) contracts.Erro
 
     var i: usize = 0;
     for (i < sha256.BLOCK_SIZE) {
-        inner_pad[i]         = key_block[i] ^ 0x36;
-        context.outer_pad[i] = key_block[i] ^ 0x5C;
-        i                    = i + 1;
+        inner_pad[i] = key_block[i] ^ 0x36;
+        outer_pad[i] = key_block[i] ^ 0x5C;
+        i            = i + 1;
     }
-    if (!lift.update256_secret(?context.inner, ?inner_pad[0], sha256.BLOCK_SIZE)) {
+    if (!lift.update256_secret(?context.inner, ?inner_pad[0], sha256.BLOCK_SIZE) ||
+        !lift.update256_secret(?context.outer, ?outer_pad[0], sha256.BLOCK_SIZE)) {
         ct.zeroize(?key_block[0], sha256.BLOCK_SIZE);
         ct.zeroize(?inner_pad[0], sha256.BLOCK_SIZE);
+        ct.zeroize(?outer_pad[0], sha256.BLOCK_SIZE);
         ct.zeroize(?key_digest[0], sha256.DIGEST_SIZE);
         dnit256(context);
         ret contracts.INVALID_STATE;
     }
     ct.zeroize(?key_block[0], sha256.BLOCK_SIZE);
     ct.zeroize(?inner_pad[0], sha256.BLOCK_SIZE);
+    ct.zeroize(?outer_pad[0], sha256.BLOCK_SIZE);
     ct.zeroize(?key_digest[0], sha256.DIGEST_SIZE);
     context.active = true;
     ret contracts.OK;
@@ -106,8 +127,8 @@ pub fun init256(context: *Context256, key: contracts.SecretBytes) contracts.Erro
 #[constant_time("soft")]
 pub fun init384(context: *Context384, key: contracts.SecretBytes) contracts.Error {
     if (context == nil) { ret contracts.INVALID_INPUT; }
-    context.inner = sha512.secret384_init();
-    ct.zeroize(?context.outer_pad[0], sha512.BLOCK_SIZE);
+    context.inner  = sha512.secret384_init();
+    context.outer  = sha512.secret384_init();
     context.active = false;
     if (key.len != 0 && key.data == nil) {
         dnit384(context);
@@ -116,9 +137,11 @@ pub fun init384(context: *Context384, key: contracts.SecretBytes) contracts.Erro
 
     var key_block:  [128]^u8;
     var inner_pad:  [128]^u8;
+    var outer_pad:  [128]^u8;
     var key_digest: [48]^u8;
     ct.zeroize(?key_block[0], sha512.BLOCK_SIZE);
     ct.zeroize(?inner_pad[0], sha512.BLOCK_SIZE);
+    ct.zeroize(?outer_pad[0], sha512.BLOCK_SIZE);
     ct.zeroize(?key_digest[0], sha512.DIGEST_SIZE_384);
 
     if (key.len > sha512.BLOCK_SIZE) {
@@ -128,6 +151,7 @@ pub fun init384(context: *Context384, key: contracts.SecretBytes) contracts.Erro
             sha512.secret384_dnit(?key_state);
             ct.zeroize(?key_block[0], sha512.BLOCK_SIZE);
             ct.zeroize(?inner_pad[0], sha512.BLOCK_SIZE);
+            ct.zeroize(?outer_pad[0], sha512.BLOCK_SIZE);
             ct.zeroize(?key_digest[0], sha512.DIGEST_SIZE_384);
             dnit384(context);
             ret contracts.INVALID_KEY;
@@ -150,21 +174,56 @@ pub fun init384(context: *Context384, key: contracts.SecretBytes) contracts.Erro
 
     var i: usize = 0;
     for (i < sha512.BLOCK_SIZE) {
-        inner_pad[i]         = key_block[i] ^ 0x36;
-        context.outer_pad[i] = key_block[i] ^ 0x5C;
-        i                    = i + 1;
+        inner_pad[i] = key_block[i] ^ 0x36;
+        outer_pad[i] = key_block[i] ^ 0x5C;
+        i            = i + 1;
     }
-    if (!lift.update384_secret(?context.inner, ?inner_pad[0], sha512.BLOCK_SIZE)) {
+    if (!lift.update384_secret(?context.inner, ?inner_pad[0], sha512.BLOCK_SIZE) ||
+        !lift.update384_secret(?context.outer, ?outer_pad[0], sha512.BLOCK_SIZE)) {
         ct.zeroize(?key_block[0], sha512.BLOCK_SIZE);
         ct.zeroize(?inner_pad[0], sha512.BLOCK_SIZE);
+        ct.zeroize(?outer_pad[0], sha512.BLOCK_SIZE);
         ct.zeroize(?key_digest[0], sha512.DIGEST_SIZE_384);
         dnit384(context);
         ret contracts.INVALID_STATE;
     }
     ct.zeroize(?key_block[0], sha512.BLOCK_SIZE);
     ct.zeroize(?inner_pad[0], sha512.BLOCK_SIZE);
+    ct.zeroize(?outer_pad[0], sha512.BLOCK_SIZE);
     ct.zeroize(?key_digest[0], sha512.DIGEST_SIZE_384);
     context.active = true;
+    ret contracts.OK;
+}
+
+# copy an active context, its key and the message so far, over another
+#
+# the source is unchanged. whatever `context` held is replaced, and it needs its
+# own `final256` or `dnit256`
+# ---
+# context: the context to overwrite
+# source:  the active context to copy
+# ret:     `INVALID_STATE` when the source is not active, `context` unchanged
+#[constant_time("soft")]
+pub fun clone256(context: *Context256, source: *Context256) contracts.Error {
+    if (context == nil)                  { ret contracts.INVALID_INPUT; }
+    if (source == nil || !source.active) { ret contracts.INVALID_STATE; }
+    @context = @source;
+    ret contracts.OK;
+}
+
+# copy an active context, its key and the message so far, over another
+#
+# the source is unchanged. whatever `context` held is replaced, and it needs its
+# own `final384` or `dnit384`
+# ---
+# context: the context to overwrite
+# source:  the active context to copy
+# ret:     `INVALID_STATE` when the source is not active, `context` unchanged
+#[constant_time("soft")]
+pub fun clone384(context: *Context384, source: *Context384) contracts.Error {
+    if (context == nil)                  { ret contracts.INVALID_INPUT; }
+    if (source == nil || !source.active) { ret contracts.INVALID_STATE; }
+    @context = @source;
     ret contracts.OK;
 }
 
@@ -210,19 +269,12 @@ pub fun final256(context: *Context256, tag: *^u8) contracts.Error {
     var inner_digest: [32]^u8;
     ct.zeroize(?inner_digest[0], sha256.DIGEST_SIZE);
     sha256.final_secret(?context.inner, ?inner_digest[0]);
-    sha256.secret_dnit(?context.inner);
-
-    var outer: sha256.SecretState;
-    outer = sha256.secret_init();
-    if (!lift.update256_secret(?outer, ?context.outer_pad[0], sha256.BLOCK_SIZE) ||
-        !lift.update256_secret(?outer, ?inner_digest[0], sha256.DIGEST_SIZE)) {
-        sha256.secret_dnit(?outer);
+    if (!lift.update256_secret(?context.outer, ?inner_digest[0], sha256.DIGEST_SIZE)) {
         ct.zeroize(?inner_digest[0], sha256.DIGEST_SIZE);
         dnit256(context);
         ret contracts.INVALID_STATE;
     }
-    sha256.final_secret(?outer, tag);
-    sha256.secret_dnit(?outer);
+    sha256.final_secret(?context.outer, tag);
     ct.zeroize(?inner_digest[0], sha256.DIGEST_SIZE);
     dnit256(context);
     ret contracts.OK;
@@ -238,19 +290,12 @@ pub fun final384(context: *Context384, tag: *^u8) contracts.Error {
     var inner_digest: [48]^u8;
     ct.zeroize(?inner_digest[0], sha512.DIGEST_SIZE_384);
     sha512.final_secret384(?context.inner, ?inner_digest[0]);
-    sha512.secret384_dnit(?context.inner);
-
-    var outer: sha512.SecretState384;
-    outer = sha512.secret384_init();
-    if (!lift.update384_secret(?outer, ?context.outer_pad[0], sha512.BLOCK_SIZE) ||
-        !lift.update384_secret(?outer, ?inner_digest[0], sha512.DIGEST_SIZE_384)) {
-        sha512.secret384_dnit(?outer);
+    if (!lift.update384_secret(?context.outer, ?inner_digest[0], sha512.DIGEST_SIZE_384)) {
         ct.zeroize(?inner_digest[0], sha512.DIGEST_SIZE_384);
         dnit384(context);
         ret contracts.INVALID_STATE;
     }
-    sha512.final_secret384(?outer, tag);
-    sha512.secret384_dnit(?outer);
+    sha512.final_secret384(?context.outer, tag);
     ct.zeroize(?inner_digest[0], sha512.DIGEST_SIZE_384);
     dnit384(context);
     ret contracts.OK;

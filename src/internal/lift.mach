@@ -1,13 +1,14 @@
-# public input into the secret-typed sha-2 and blake2b states, and the length
-# bounds
+# public input into the secret-typed sha-1, sha-2 and blake2b states, and the
+# length bounds
 #
 # the secret entries take `*^u8` only, so public bytes are lifted here in
 # block-sized steps through a secret stack buffer that is zeroized after. every
-# sha-2 update reports whether the running length stays inside the algorithm's
+# sha-1 and sha-2 update reports whether the running length stays inside the algorithm's
 # bound, which callers surface as an invalid input. blake2b's 128-bit counter
 # has no reachable bound
 
 use crypto.hash.blake2b;
+use crypto.hash.sha1;
 use crypto.hash.sha256;
 use crypto.hash.sha512;
 use std.crypto.ct;
@@ -16,6 +17,7 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 
+pub val SHA1_MAX_BYTES:   u64 = 0x1FFFFFFFFFFFFFFF;
 pub val SHA256_MAX_BYTES: u64 = 0x1FFFFFFFFFFFFFFF;
 pub val SHA384_MAX_BYTES: u64 = 0xFFFFFFFFFFFFFFFF;
 pub val SHA512_MAX_BYTES: u64 = SHA384_MAX_BYTES;
@@ -131,4 +133,43 @@ pub fun update_blake2b_public(state: *blake2b.SecretState, data: *u8, len: usize
         offset = offset + take;
     }
     ct.zeroize(?lifted[0], blake2b.BLOCK_SIZE);
+}
+
+# feed secret bytes into a secret sha-1 state
+# ---
+# state: the state to feed
+# data:  secret input, read only when `len` is not zero
+# len:   input length in bytes
+# ret:   false, with the state unchanged, when the total would pass the bound
+#[constant_time("soft")]
+pub fun update_sha1_secret(state: *sha1.SecretState, data: *^u8, len: usize) bool {
+    if (len::u64 > SHA1_MAX_BYTES - state.total) { ret false; }
+    sha1.update_secret(state, data, len);
+    ret true;
+}
+
+# feed public bytes into a secret sha-1 state, lifted block by block
+# ---
+# state: the state to feed
+# data:  public input, read only when `len` is not zero
+# len:   input length in bytes
+# ret:   false, with the state unchanged, when the total would pass the bound
+#[constant_time("soft")]
+pub fun update_sha1_public(state: *sha1.SecretState, data: *u8, len: usize) bool {
+    if (len::u64 > SHA1_MAX_BYTES - state.total) { ret false; }
+    var lifted: [64]^u8;
+    var offset: usize = 0;
+    for (offset < len) {
+        var take: usize = len - offset;
+        if (take > sha1.BLOCK_SIZE) { take = sha1.BLOCK_SIZE; }
+        var i: usize = 0;
+        for (i < take) {
+            lifted[i] = data[offset + i];
+            i         = i + 1;
+        }
+        sha1.update_secret(state, ?lifted[0], take);
+        offset = offset + take;
+    }
+    ct.zeroize(?lifted[0], sha1.BLOCK_SIZE);
+    ret true;
 }

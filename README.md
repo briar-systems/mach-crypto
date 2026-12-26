@@ -13,10 +13,13 @@ state machines belong in protocol repositories such as `mach-tls`.
 - `crypto.system.allocator` and `crypto.system.entropy` supply the operating
   system's locked secret allocators and its entropy source.
 - `crypto.hash` provides incremental SHA-256 and SHA-384 transcript hashing,
-  and BLAKE2b with keyed, salted, personalized and tree modes.
+  BLAKE2b with keyed, salted, personalized and tree modes, and SHA-1 for legacy
+  formats only.
 - `crypto.hmac` provides one-shot HMAC-SHA-256 and HMAC-SHA-384, with public or
   secret tags.
 - `crypto.hkdf` provides SHA-256 and SHA-384 extract and expand operations.
+- `crypto.pbkdf2` derives keys from passwords with PBKDF2-HMAC-SHA-256.
+- `crypto.drbg.hmac_sha256` expands caller-supplied entropy with HMAC_DRBG.
 - `crypto.aead.aes_gcm` provides AES-128-GCM and AES-256-GCM record protection.
 - `crypto.cipher.aes` provides the AES-128 and AES-256 block cipher under one
   expanded key.
@@ -212,6 +215,25 @@ The secret state, snapshot clones, lift buffers and temporary digests are
 explicitly zeroized, and the compression is checked constant-time at the
 secret instance.
 
+## SHA-1
+
+SHA-1 is broken and is here only to read and write existing formats that name
+it. Never use it for new integrity, signature or authentication purposes.
+
+`hash.Sha1` hashes public input under the transcript contract above:
+`empty_sha1`, `sha1_init`, `update_sha1`, `snapshot_sha1`, `final_sha1` and
+`sha1_dnit`. `hash.Sha1Secret` runs on a secret-typed state, for a legacy format
+that hashes a password or a key. It takes secret bytes through
+`update_sha1_secret` and public bytes, such as a salt, through
+`update_sha1_public`, in any order, and writes the digest to a
+`contracts.SecretBuffer`. Declassifying it is the caller's decision. Input is
+bounded to `2^61 - 1` bytes. A refused call leaves the context and the output
+unchanged.
+
+`crypto.hash.sha1` is the primitive under both. The secret state, snapshot
+clones, lift buffers, message schedule and working words are explicitly
+zeroized, and the compression is checked constant-time at the secret instance.
+
 ## HMAC and HKDF
 
 `hmac.sha256` and `hmac.sha384` accept secret keys, public messages, and
@@ -241,6 +263,48 @@ Every validation failure returns `written = 0` without changing output. Public
 buffers cannot alias nonempty secret buffers under Mach's secret-welded pointer
 types. Internal SHA-2 state, schedules, HMAC pads, intermediate tags,
 pseudorandom key snapshots, and expansion blocks are explicitly zeroized.
+
+## PBKDF2
+
+`pbkdf2.derive_sha256` derives a secret key from a secret password, a public
+salt and a public iteration count, following RFC 8018. It takes the requested
+length apart from the output, whose capacity must cover it, and writes exactly
+that many bytes. An empty password and an empty salt are valid. The password's
+HMAC state is keyed once and copied for every iteration.
+
+A zero iteration count, a zero length and a length past `SHA256_MAX_OUTPUT`,
+which is `2^32 - 1` blocks of 32 bytes, are refused. Every refusal returns
+`written = 0` without changing output. Output may overlap the password. The
+module sets no minimum count, since a caller that reads an old file has to use
+the file's, so a new design picks its own from current guidance.
+
+The keyed HMAC state, its copies, and every intermediate block are secret-typed
+and explicitly zeroized.
+
+## HMAC-DRBG
+
+`drbg.hmac_sha256.Context` is one HMAC_DRBG with SHA-256, following NIST SP
+800-90A Revision 1, at a security strength of 256 bits. Construct it with
+`empty`, seed it with `init`, call `generate` and `reseed` any number of times,
+and release it with `dnit`, which zeroizes it and is idempotent. It is move-only
+by contract, since two copies give the same output.
+
+The module never acquires entropy and never reseeds by itself. `init` and
+`reseed` take at least 32 bytes of secret entropy from the caller, for instance
+from `crypto.system.entropy`. `init` also takes a public nonce of at least 16
+bytes and an optional public personalization. `reseed` and `generate` take
+optional public additional input. Each input is bounded to `2^32` bytes. For
+prediction resistance, call `reseed` before each `generate` and pass the
+additional input to `reseed` alone.
+
+`generate` takes the requested length, at most 65,536 bytes, apart from the
+secret output, whose capacity must cover it. One seed serves `2^48` requests.
+After that `generate` returns `RESEED_REQUIRED`, an error nothing else returns,
+until `reseed` succeeds. A context that is not active returns `INVALID_STATE`.
+Every refusal leaves the context and the output unchanged.
+
+The key, the chaining value, the working copy each call runs on and every HMAC
+state are secret-typed and explicitly zeroized.
 
 ## AES-GCM
 

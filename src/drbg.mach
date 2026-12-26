@@ -1,0 +1,3 @@
+# deterministic random bit generator module surface
+
+fwd crypto.drbg.hmac_sha256;

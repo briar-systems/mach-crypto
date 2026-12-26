@@ -1,0 +1,152 @@
+# pbkdf2 password-based key derivation (RFC 8018 section 5.2)
+#
+# the iteration count is the whole cost to an attacker, so take it from current
+# guidance rather than from the RFC's old minimum of 1000. the hmac key pads are
+# hashed once a call, and every iteration starts from a copy of that state.
+
+use crypto.contracts;
+use crypto.hash.sha256;
+use core: crypto.internal.hmac;
+use crypto.internal.lift;
+use std.crypto.ct;
+use std.types.size.usize;
+
+# the longest derived key, `2^32 - 1` blocks. it needs a u64 on a 32-bit target
+pub val SHA256_MAX_OUTPUT: u64 = 0xFFFFFFFF * 32;
+
+# the hmac output, which is the length of one derived block
+val SHA256_HASH_SIZE: usize = 32;
+# the block index that follows the salt
+val INDEX_SIZE: usize = 4;
+
+fun failed(error: contracts.Error) contracts.Operation {
+    ret contracts.Operation{error: error, written: 0};
+}
+
+# one iteration: the hmac of one message under the shared key
+# ---
+# keyed: the keyed state, unchanged
+# u:     the previous block, replaced by its hmac
+#[constant_time("soft")]
+fun iterate256(keyed: *core.Context256, u: *^u8) contracts.Error {
+    var context: core.Context256;
+    var error:   contracts.Error = core.clone256(?context, keyed);
+    if (error == contracts.OK) { error = core.update256_secret(?context, u, SHA256_HASH_SIZE); }
+    if (error == contracts.OK) { error = core.final256(?context, u); }
+    core.dnit256(?context);
+    ret error;
+}
+
+# the first iteration: the hmac of the salt and the block index
+# ---
+# keyed: the keyed state, unchanged
+# salt:  the public salt
+# index: the block's index, from one
+# u:     receives the 32-byte hmac
+#[constant_time("soft")]
+fun begin256(keyed: *core.Context256, salt: contracts.Bytes, index: u32, u: *^u8) contracts.Error {
+    val encoded: [4]u8           = [4]u8{(index >> 24)::u8, (index >> 16)::u8, (index >> 8)::u8, index::u8};
+    var context: core.Context256;
+    var error:   contracts.Error = core.clone256(?context, keyed);
+    if (error == contracts.OK) { error = core.update256_public(?context, salt.data, salt.len); }
+    if (error == contracts.OK) { error = core.update256_public(?context, ?encoded[0], INDEX_SIZE); }
+    if (error == contracts.OK) { error = core.final256(?context, u); }
+    core.dnit256(?context);
+    ret error;
+}
+
+# derive one block, the xor of every iteration
+# ---
+# keyed:      the keyed state, unchanged
+# salt:       the public salt
+# iterations: the iteration count, at least one
+# index:      the block's index, from one
+# block:      receives the 32-byte block, wiped on failure
+#[constant_time("soft")]
+fun block256(keyed: *core.Context256, salt: contracts.Bytes, iterations: u64, index: u32,
+    block: *^u8) contracts.Error {
+    var u:     [32]^u8;
+    var error: contracts.Error = begin256(keyed, salt, index, ?u[0]);
+    var i:     usize           = 0;
+    for (i < SHA256_HASH_SIZE) {
+        block[i] = u[i];
+        i        = i + 1;
+    }
+
+    var done: u64 = 1;
+    for (error == contracts.OK && done < iterations) {
+        error = iterate256(keyed, ?u[0]);
+        i     = 0;
+        for (i < SHA256_HASH_SIZE) {
+            block[i] = block[i] ^ u[i];
+            i        = i + 1;
+        }
+        done = done + 1;
+    }
+
+    ct.zeroize(?u[0], SHA256_HASH_SIZE);
+    if (error != contracts.OK) { ct.zeroize(block, SHA256_HASH_SIZE); }
+    ret error;
+}
+
+# derive `len` bytes of key from a password with pbkdf2-hmac-sha-256
+#
+# a refusal writes nothing. an empty password and an empty salt are valid. the
+# output may overlap the password because the password is hashed into the keyed
+# state before the first write. the running time is `iterations` times the
+# number of 32-byte blocks in `len`, both public.
+# ---
+# password:   the secret password, of any length
+# salt:       the public salt, at least 16 random bytes in a new design
+# iterations: the iteration count, at least one
+# len:        the length of the derived key, 1 to `SHA256_MAX_OUTPUT` bytes
+# output:     receives the derived key, and holds at least `len` bytes
+# ret:        `len` written, or `INVALID_INPUT` for a zero or oversized length, a
+#             zero iteration count or a nil pointer, `OUTPUT_TOO_SMALL` for a
+#             capacity below `len`, or `INVALID_KEY` for a password past
+#             sha-256's input bound
+#[constant_time("soft")]
+pub fun derive_sha256(password: contracts.SecretBytes, salt: contracts.Bytes, iterations: u64,
+    len: usize, output: contracts.SecretBuffer) contracts.Operation {
+    if (password.len != 0 && password.data == nil) { ret failed(contracts.INVALID_INPUT); }
+    if (salt.len != 0 && salt.data == nil)         { ret failed(contracts.INVALID_INPUT); }
+    if (iterations == 0)                           { ret failed(contracts.INVALID_INPUT); }
+    if (len == 0 || len::u64 > SHA256_MAX_OUTPUT)  { ret failed(contracts.INVALID_INPUT); }
+    if (output.capacity < len)                     { ret failed(contracts.OUTPUT_TOO_SMALL); }
+    if (output.data == nil)                        { ret failed(contracts.INVALID_INPUT); }
+
+    # the salt shares its hash with the inner pad and the block index
+    if (salt.len::u64 > lift.SHA256_MAX_BYTES - sha256.BLOCK_SIZE::u64 - INDEX_SIZE::u64) {
+        ret failed(contracts.INVALID_INPUT);
+    }
+
+    var keyed: core.Context256;
+    var error: contracts.Error = core.init256(?keyed, password);
+    if (error != contracts.OK) { ret failed(error); }
+
+    var block:   [32]^u8;
+    var written: usize = 0;
+    var index:   u32   = 1;
+    for (error == contracts.OK && written < len) {
+        error = block256(?keyed, salt, iterations, index, ?block[0]);
+        if (error == contracts.OK) {
+            var take: usize = len - written;
+            if (take > SHA256_HASH_SIZE) { take = SHA256_HASH_SIZE; }
+            var i: usize = 0;
+            for (i < take) {
+                output.data[written + i] = block[i];
+                i                        = i + 1;
+            }
+            written = written + take;
+            index   = index + 1;
+        }
+    }
+
+    ct.zeroize(?block[0], SHA256_HASH_SIZE);
+    core.dnit256(?keyed);
+    if (error != contracts.OK) {
+        ct.zeroize(output.data, written);
+        ret failed(error);
+    }
+    ret contracts.Operation{error: contracts.OK, written: written};
+}
