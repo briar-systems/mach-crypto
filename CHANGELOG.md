@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.31.5] - 2026-12-26
+
 ### Changed
 
 - AES-GCM's and ChaCha20-Poly1305's sealing of public plaintext takes a plaintext that lies where the output goes, and seals it in place (#251). AES-GCM gains the one-shot `seal_public` that ChaCha20-Poly1305 has.
