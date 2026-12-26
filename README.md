@@ -337,7 +337,9 @@ overlap output because both are fully consumed before the first write.
 plaintext that is public already, such as a file a server sends to anyone. They
 take it as `Bytes` with a second, short `Bytes` sealed right after it, so a TLS
 1.3 content type needs no copy of the content. The output is what sealing the
-two joined gives. Neither part may overlap output.
+two joined gives. The plaintext may lie where the output goes, both starting at
+the same byte, and is then sealed in place. Neither part may overlap output in
+any other way. `aead.aes_gcm.seal_public` is the one-shot form.
 
 `aead.aes_gcm.open` accepts ciphertext followed by its complete tag and
 authenticates the entire record before decrypting any byte. On authentication

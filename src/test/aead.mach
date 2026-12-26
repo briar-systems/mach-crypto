@@ -459,6 +459,65 @@ test aead__public_parts_seal_as_the_payload_they_join_to {
     ret 0;
 }
 
+# a public plaintext that lies where its output goes seals to what it does from
+# elsewhere, across every group the wide and narrow kernels take
+test aead__public_plaintext_seals_in_place {
+    var key: [32]^u8;
+    fill_secret(?key[0], 5, 32);
+    var nonce:   [12]u8;
+    var aad:     [5]u8;
+    var context: aes_gcm.Context = aes_gcm.empty();
+    if (aes_gcm.init(?context, contracts.SecretBytes{data: ?key[0], len: 32}) != contracts.OK) { ret 1; }
+    val key_bytes: contracts.SecretBytes = contracts.SecretBytes{data: ?key[0], len: 32};
+    val nonces:    contracts.Bytes       = contracts.Bytes{data: ?nonce[0], len: 12};
+    val aads:      contracts.Bytes       = contracts.Bytes{data: ?aad[0], len: 5};
+    val none:      contracts.Bytes       = contracts.Bytes{data: nil, len: 0};
+
+    var open:     [1500]u8;
+    var expected: [1516]u8;
+    var actual:   [1516]u8;
+    val lengths:  [10]usize = [10]usize{1, 16, 63, 64, 65, 255, 256, 511, 1435, 1500};
+    var length:   usize     = 0;
+    for (length < 10) {
+        val payload: usize = lengths[length];
+        var cipher:  usize = 0;
+        for (cipher < 3) {
+            var i: usize = 0;
+            for (i < payload) {
+                open[i]   = (i * 11 + length)::u8;
+                actual[i] = open[i];
+                i         = i + 1;
+            }
+            val apart: contracts.Bytes  = contracts.Bytes{data: ?open[0], len: payload};
+            val here:  contracts.Bytes  = contracts.Bytes{data: ?actual[0], len: payload};
+            val want:  contracts.Buffer = contracts.Buffer{data: ?expected[0], capacity: payload + 16};
+            val got:   contracts.Buffer = contracts.Buffer{data: ?actual[0], capacity: payload + 16};
+
+            var sealed:  contracts.Operation;
+            var inplace: contracts.Operation;
+            if (cipher == 0) {
+                sealed  = aes_gcm.seal_public_with(?context, nonces, aads, apart, none, want);
+                inplace = aes_gcm.seal_public_with(?context, nonces, aads, here, none, got);
+            }
+            or (cipher == 1) {
+                sealed  = aes_gcm.seal_public_with(?context, nonces, aads, apart, none, want);
+                inplace = aes_gcm.seal_public(key_bytes, nonces, aads, here, none, got);
+            }
+            or {
+                sealed  = chacha20_poly1305.seal_public(key_bytes, nonces, aads, apart, none, want);
+                inplace = chacha20_poly1305.seal_public(key_bytes, nonces, aads, here, none, got);
+            }
+            if (sealed.error != contracts.OK || inplace.error != contracts.OK ||
+                inplace.written != payload + 16) { ret 2; }
+            if (!public_equal(?expected[0], ?actual[0], payload + 16)) { ret 3; }
+            cipher = cipher + 1;
+        }
+        length = length + 1;
+    }
+    if (aes_gcm.dnit(?context) != contracts.OK) { ret 4; }
+    ret 0;
+}
+
 test aes_gcm__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it {
     var key: [32]^u8;
     fill_secret(?key[0], 3, 32);

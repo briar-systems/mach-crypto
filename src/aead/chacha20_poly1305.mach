@@ -124,7 +124,9 @@ pub fun seal(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.
 #
 # the output is what seal gives for the plaintext with the suffix after it, so a
 # tls 1.3 content type needs no room behind the content. the contract is seal's,
-# and neither part may overlap output.
+# except that the plaintext may lie where the output goes, both starting at the
+# same byte, and is then sealed in place. neither part may overlap output in any
+# other way.
 #[constant_time("soft")]
 pub fun seal_public(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.Bytes,
     plaintext: contracts.Bytes, suffix: contracts.Bytes, output: contracts.Buffer) contracts.Operation {
