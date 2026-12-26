@@ -610,7 +610,7 @@ emitted assembly. The two artifact sets must be byte-for-byte identical.
 
 A successful run publishes an immutable machine-readable evidence directory
 under `out/assurance/` and updates `out/assurance/current`. The report records
-the exact Git commit, compiler binary hash, compiler version, dependency lock,
+the exact Git commit, compiler binary hash, compiler version, dependency pins,
 target, profile, algorithm, vector source, logs, generated-code samples, and
 artifact hashes. `tools/assurance verify` rejects missing, modified, or stale
 evidence. See [the assurance guide](doc/assurance.md) for the complete contract.

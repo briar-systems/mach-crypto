@@ -1,0 +1,2 @@
+module	function	arch	profile	wipes	reason
+crypto/signature	crypto.signature.sign_ecdsa_p256_sha256	riscv32,wasm32	release	2	the hash refuses only a message of 2^61 bytes or more, which a 32-bit length cannot state

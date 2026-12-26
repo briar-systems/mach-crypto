@@ -14,12 +14,11 @@ tools/assurance run
 ```
 
 The gate first resolves the dependencies of the package and of every project it
-tests, so it runs from a fresh clone or worktree. Resolution that would rewrite
-a lock fails the clean-tree assertion instead. The command fails unless every
-required command, manifest, dependency lock, test, target, profile, and
-generated artifact is present. It publishes only a
-complete run. Partial work remains in a temporary directory and is removed on
-exit.
+tests, so it runs from a fresh clone or worktree, and has `mach dep verify` hold
+what is under `dep/` to the commits `mach.toml` pins. The command fails unless
+every required command, manifest, dependency, test, target, profile, and
+generated artifact is present. It publishes only a complete run. Partial work
+remains in a temporary directory and is removed on exit.
 
 Successful evidence is written to an immutable timestamped directory below
 `out/assurance/`. `out/assurance/current` points to the latest complete run.
@@ -33,7 +32,8 @@ The layers run separately so one kind of evidence cannot stand in for another:
 2. Each official-vector test runs alone in both profiles.
 3. Each independent or differential test runs alone in both profiles.
 4. Each hostile or invalid-input test runs alone in both profiles.
-5. Each behavioral zeroization test runs alone in both profiles.
+5. Each behavioral zeroization test runs alone in both profiles. A test of
+   layers 2 to 5 that skips on the host fails the gate, since it shows nothing.
 6. Every constant-time algorithm in `assurance/algorithms.tsv` is recorded as
    accepted by mach's secret-flow checker in the verified build of every
    target and profile. That the checker refuses what it must, among it a
@@ -46,12 +46,11 @@ The layers run separately so one kind of evidence cannot stand in for another:
    hardware: `test/run/secret/hard_admitted.mach` must build on each of them
    and `test/refuse/secret/hard_target.mach` is refused on the others.
 7. Every project is built for every target its manifest declares and both
-   profiles with emitted IR and emitted assembly (IR verification is mandatory
-   in mach 5.0).
+   profiles with emitted IR, optimized IR and, where the target has a listing,
+   assembly. mach verifies the IR of every build.
 8. A second clean matrix build must produce byte-identical artifacts.
-9. Every module named by `assurance/zeroization.tsv` must retain explicit
-   calls to `std.crypto.ct.zeroize` in generated IR. Security-critical release
-   assembly named by that policy must also reference it.
+9. Every wipe the source asks for is in the generated code of every target and
+   profile, as `tools/wipes` checks (see below).
 
 `assurance/tests.tsv` binds each focused test to its category, algorithm, and
 vector or contract source. `assurance/algorithms.tsv` is the algorithm and
@@ -64,12 +63,59 @@ in AES-GCM multiplies carry-less and does not use `word`. `assurance/projects.ts
 the complete build matrix. These files are release policy, not advisory
 documentation.
 
+## Wipes
+
+A wipe is a `$zeroize`, a call of std's `ct.zeroize`, or a call of a function of
+this package named for wiping (`wipe`, `dnit`) that reaches one. mach lowers
+`$zeroize` to a kept fill. mirl's IR marks it `#[kept]`, no pass may remove it,
+and the mark stays on every store the fill becomes, in whichever function it is
+inlined. So a wipe is followed by its mark, not by a call that release code no
+longer makes. An ordinary loop of zero stores has no mark, and the optimizer
+does remove it when the memory is dead.
+
+`tools/wipes` fails unless, on each target and in each profile:
+
+1. Each module's source has exactly as many wipes as the `wipes` column of
+   `assurance/zeroization.tsv` says, and no module has wipes without a row. A
+   count is `2,aarch64=5` where an architecture has its own. Removing a wipe
+   fails here, and so does adding one, until the policy says so too.
+2. Each function named `wipe` reaches a kept fill.
+3. Each of those wipes still has a kept store or a wiping call behind it in the
+   optimized IR, in every function that holds it and in every inlined copy.
+   `assurance/unreachable.tsv` lists the wipes on a path the target can never
+   take, with the reason. A row that no longer matches fails too.
+4. Each function's assembly stores at least as many zero bytes as its optimized
+   IR does, and makes the same wiping calls. This reads the release build
+   itself, for every module with `assembly_required` set to `yes`. wasm32 has no
+   listing, so its evidence ends at the optimized IR.
+
+Steps 1 to 3 need source positions, which only a build with debug information
+has. Debug information changes the code mach emits, so the release profile is
+built a second time with it, and both builds have to wipe the same bytes and
+make the same wiping calls in every function.
+
+Step 4 counts zero bytes for a function as a whole. A register that happens to
+hold zero when it is spilled adds a few, 24 at most and in at most ten functions
+of a target, so a lost store no larger than that could hide there. The check
+covers the wipes of memory that the language guarantees, not registers.
+
+`tools/wipes linux-x86_64` checks one target by itself in a few seconds, and
+`tools/wipes` every target. CI runs the first, and `tools/test-selection`.
+
+## Test selection
+
+`tools/test-selection` fails unless the `tests` artifact collects every test
+declared under `src`: a test at the top of its module on every target the
+artifact declares, and a test inside a `$if` on at least one of them. The
+artifact leaves out uefi and freestanding, which have not the pages and entropy
+that the system modules it tests need.
+
 ## Machine-readable output
 
 Each evidence directory contains:
 
 - `metadata.tsv` with the Git commit, clean-tree assertion, exact compiler
-  binary SHA-256, compiler version, dependency-lock SHA-256, policy SHA-256,
+  binary SHA-256, compiler version, dependency-pin SHA-256, policy SHA-256,
   targets, profiles, and creation time
 - `results.tsv` with one result per independent test, build, leakage check, and
   zeroization inspection
@@ -79,7 +125,9 @@ Each evidence directory contains:
 - `state.tsv` with functional availability, the automated assurance level, and
   independent review as separate columns
 - `logs/` with Mach's NDJSON test output and build diagnostics
-- `generated/` with the inspected IR and release assembly
+- `wipes.tsv` with the wipes, kept bytes and wiping calls of each module on
+  each target and profile, and the zero bytes its assembly stores
+- `generated/` with the inspected optimized IR and assembly
 - `evidence.sha256` covering every evidence file
 
 TSV fields never contain tabs or newlines. Test logs retain Mach's native NDJSON
@@ -94,8 +142,8 @@ tools/assurance verify
 ```
 
 Verification fails closed when the working tree is dirty, `HEAD` differs, the
-compiler binary changes, the committed dependency pins under `dep/` change, policy changes, an evidence file
-changes, a required status is not `PASS`, review state is conflated with
+compiler binary changes, the dependency pins change or `dep/` differs from them,
+policy changes, an evidence file changes, a required status is not `PASS`, review state is conflated with
 availability, or a live generated artifact is missing or has a different size
 or hash.
 

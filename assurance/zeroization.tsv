@@ -1,30 +1,37 @@
-algorithm	module	assembly_required
-aes-128-gcm,aes-256-gcm	crypto/aead/aes_gcm	yes
-chacha20-poly1305	crypto/aead/chacha20_poly1305	yes
-key-containers	crypto/encoding/keys	no
-x25519	crypto/group/x25519	yes
-sha-1,sha-256,sha-384,blake2b	crypto/hash	no
-sha-1	crypto/hash/sha1	no
-hkdf-sha-256,hkdf-sha-384	crypto/hkdf	yes
-hmac-sha-256,hmac-sha-384	crypto/hmac	yes
-aes-128-cbc,aes-256-cbc	crypto/cipher/aes_cbc	yes
-aes-128-gcm,aes-256-gcm,aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/hardware	yes
-aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/inverse	yes
-aes-128-gcm,aes-256-gcm,aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/software	yes
-pbkdf2-hmac-sha-256	crypto/pbkdf2	no
-hmac-drbg-sha-256	crypto/drbg/hmac_sha256	no
-aes-128-gcm,aes-256-gcm	crypto/internal/ghash	yes
-aes-128-gcm,aes-256-gcm	crypto/internal/ghash/hardware	yes
-aes-128-gcm,aes-256-gcm	crypto/internal/ghash/software	yes
-chacha20-poly1305	crypto/internal/chacha20	yes
-ed25519	crypto/internal/ed25519	yes
-hmac-sha-256,hmac-sha-384,pbkdf2-hmac-sha-256,hmac-drbg-sha-256	crypto/internal/hmac	yes
-p-256-ecdh,ecdsa-p256-sha256,ecdsa-p256-sha384,ecdsa-p256-sha512	crypto/internal/p256	yes
-ecdsa-p384-sha384,ecdsa-p384-sha256,ecdsa-p384-sha512	crypto/internal/p384	yes
-ecdsa-p521-sha256,ecdsa-p521-sha384,ecdsa-p521-sha512	crypto/internal/p521	yes
-chacha20-poly1305	crypto/internal/poly1305	yes
-rsa-pss-sha256,rsa-pss-sha384,rsa-pkcs1-sha256,rsa-pkcs1-sha384,rsa-pss-sha512,rsa-pkcs1-sha512	crypto/internal/rsa	yes
-sha-1,sha-256,sha-384,sha-512,blake2b	crypto/internal/lift	yes
-x25519	crypto/internal/x25519	yes
-secret-storage	crypto/secret	yes
-ecdsa-p256-sha256,ecdsa-p384-sha384,ed25519,rsa-pss-sha256,rsa-pss-sha384,rsa-pkcs1-sha256,rsa-pkcs1-sha384,ecdsa-p256-sha384,ecdsa-p256-sha512,ecdsa-p384-sha256,ecdsa-p384-sha512,ecdsa-p521-sha256,ecdsa-p521-sha384,ecdsa-p521-sha512,rsa-pss-sha512,rsa-pkcs1-sha512	crypto/signature	yes
+algorithm	module	assembly_required	wipes
+aes-128-gcm,aes-256-gcm	crypto/aead/aes_gcm	yes	26
+chacha20-poly1305	crypto/aead/chacha20_poly1305	yes	24
+aes-128,aes-256	crypto/cipher/aes	yes	3
+aes-128-cbc,aes-256-cbc	crypto/cipher/aes_cbc	yes	3
+hmac-drbg-sha-256	crypto/drbg/hmac_sha256	yes	12
+key-containers	crypto/encoding/keys	yes	6
+p-256-ecdh	crypto/group/p256	yes	17
+x25519	crypto/group/x25519	yes	13
+sha-1,sha-256,sha-384,blake2b	crypto/hash	yes	19
+blake2b	crypto/hash/blake2b	yes	3
+sha-1	crypto/hash/sha1	yes	5
+sha-256,hmac-sha-256,hkdf-sha-256,pbkdf2-hmac-sha-256,hmac-drbg-sha-256	crypto/hash/sha256	yes	3
+sha-384,hmac-sha-384,hkdf-sha-384,ed25519	crypto/hash/sha512	yes	6
+hkdf-sha-256,hkdf-sha-384	crypto/hkdf	yes	30
+hmac-sha-256,hmac-sha-384	crypto/hmac	yes	12
+aes-128-gcm,aes-256-gcm,aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes	yes	5
+aes-128-gcm,aes-256-gcm,aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/hardware	yes	2
+aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/inverse	yes	1
+aes-128-gcm,aes-256-gcm,aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/software	yes	7
+chacha20-poly1305	crypto/internal/chacha20	yes	6
+ed25519	crypto/internal/ed25519	yes	69
+aes-128-gcm,aes-256-gcm	crypto/internal/ghash	yes	4
+aes-128-gcm,aes-256-gcm	crypto/internal/ghash/hardware	yes	2,aarch64=5
+aes-128-gcm,aes-256-gcm	crypto/internal/ghash/software	yes	1
+hmac-sha-256,hmac-sha-384,pbkdf2-hmac-sha-256,hmac-drbg-sha-256	crypto/internal/hmac	yes	58
+sha-1,sha-256,sha-384,sha-512,blake2b	crypto/internal/lift	yes	5
+ed25519,p-256-ecdh,ecdsa-p256-sha256,ecdsa-p256-sha384,ecdsa-p256-sha512,ecdsa-p384-sha384,ecdsa-p384-sha256,ecdsa-p384-sha512,ecdsa-p521-sha256,ecdsa-p521-sha384,ecdsa-p521-sha512	crypto/internal/mont	yes	9
+p-256-ecdh,ecdsa-p256-sha256,ecdsa-p256-sha384,ecdsa-p256-sha512	crypto/internal/p256	yes	59
+ecdsa-p384-sha384,ecdsa-p384-sha256,ecdsa-p384-sha512	crypto/internal/p384	yes	65
+ecdsa-p521-sha256,ecdsa-p521-sha384,ecdsa-p521-sha512	crypto/internal/p521	yes	65
+chacha20-poly1305	crypto/internal/poly1305	yes	10
+rsa-pss-sha256,rsa-pss-sha384,rsa-pkcs1-sha256,rsa-pkcs1-sha384,rsa-pss-sha512,rsa-pkcs1-sha512	crypto/internal/rsa	yes	26
+x25519	crypto/internal/x25519	yes	34
+pbkdf2-hmac-sha-256	crypto/pbkdf2	yes	7
+secret-storage	crypto/secret	yes	8
+ecdsa-p256-sha256,ecdsa-p384-sha384,ed25519,rsa-pss-sha256,rsa-pss-sha384,rsa-pkcs1-sha256,rsa-pkcs1-sha384,ecdsa-p256-sha384,ecdsa-p256-sha512,ecdsa-p384-sha256,ecdsa-p384-sha512,ecdsa-p521-sha256,ecdsa-p521-sha384,ecdsa-p521-sha512,rsa-pss-sha512,rsa-pkcs1-sha512	crypto/signature	yes	177
