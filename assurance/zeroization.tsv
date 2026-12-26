@@ -13,8 +13,6 @@ aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/inverse	yes
 aes-128-gcm,aes-256-gcm,aes-128,aes-256,aes-128-cbc,aes-256-cbc	crypto/internal/aes/software	yes
 pbkdf2-hmac-sha-256	crypto/pbkdf2	no
 hmac-drbg-sha-256	crypto/drbg/hmac_sha256	no
-aes-128-gcm,aes-256-gcm,aes-128,aes-256	crypto/internal/aes/hardware	yes
-aes-128-gcm,aes-256-gcm,aes-128,aes-256	crypto/internal/aes/software	yes
 aes-128-gcm,aes-256-gcm	crypto/internal/ghash	yes
 aes-128-gcm,aes-256-gcm	crypto/internal/ghash/hardware	yes
 aes-128-gcm,aes-256-gcm	crypto/internal/ghash/software	yes
