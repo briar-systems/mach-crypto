@@ -18,16 +18,12 @@ use std.types.size.usize;
 # the widest ring
 pub val LIMBS: usize = 9;
 
-# wipe count limbs of scratch: limb stores, not a byte loop, because this runs
-# on every ring operation
+# wipe count limbs of scratch, which is dead afterwards, so nothing but a
+# `$zeroize` keeps its stores
 #[constant_time("soft")]
 #[inline("always")]
 fun wipe(scratch: *^u64, $count: usize) {
-    var i: usize = 0;
-    for (i < count) {
-        scratch[i] = 0;
-        i          = i + 1;
-    }
+    $zeroize(scratch, count);
 }
 
 # output = value - modulus where that does not borrow, else value. value is
