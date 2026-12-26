@@ -1,44 +1,93 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
+"""check that the tests artifact runs every test declared under src
 
-# fails unless `mach test . -a tests` collects every test declared under src,
-# on every manifest target. mach tests only the selected artifact's closure
-# (briar-systems/mach#3813), so a test module that src/lib/tests.mach does not reach
-# would otherwise stop running without a sound
+mach tests only the selected artifact's closure (briar-systems/mach#3813), so a
+test module that src/lib/tests.mach does not reach would stop running without a
+sound. the artifact is listed on every target it declares:
 
-set -euo pipefail
+  - a test at the top of its module has to be collected on each of them
+  - a test inside a `$if`, which `mach fmt` indents, belongs to the targets the
+    condition picks, so it has to be collected on at least one
+"""
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-mach=${1:-mach}
-mkdir -p "$root/out"
-scratch=$(mktemp -d "$root/out/test-selection.XXXXXX")
-trap 'rm -rf -- "$scratch"' EXIT
+import collections
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
 
-cd "$root"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ARTIFACT = "tests"
+TEST = re.compile(r"^(\s*)test ([A-Za-z_]\w*) *\{")
 
-# every declaration as its qualified name, the form `mach test --list` starts each line with
-grep -rE --include='*.mach' '^[[:space:]]*test [A-Za-z_][A-Za-z0-9_]* *\{' src |
-    sed -E 's#^src/(.*)\.mach:[[:space:]]*test ([A-Za-z0-9_]+).*#crypto.\1\#\2#; s#/#.#g' |
-    sort > "$scratch/declared"
-declared=$(wc -l < "$scratch/declared")
-[[ "$declared" -gt 0 ]] || { echo "test-selection: no tests declared under src" >&2; exit 1; }
 
-status=0
-while IFS= read -r target; do
-    if ! "$mach" test . -a tests --target "$target" --list > "$scratch/listed" 2> "$scratch/error"; then
-        cat "$scratch/error" >&2
-        echo "test-selection: listing failed on $target" >&2
-        exit 1
-    fi
-    awk '{ print $1 }' "$scratch/listed" | sort > "$scratch/collected"
-    missing=$(comm -23 "$scratch/declared" "$scratch/collected")
-    if [[ -n "$missing" ]]; then
-        printf 'test-selection: %s: declared tests that `mach test . -a tests` does not collect:\n%s\n' \
-            "$target" "$missing" >&2
-        status=1
-    else
-        echo "test-selection: $target: $declared of $declared collected"
-    fi
-done < <(sed -n 's/^\[target\.\(.*\)\]$/\1/p' mach.toml)
+def fail(message):
+    sys.exit(f"test-selection: {message}")
 
-[[ "$status" == 0 ]] || echo "test-selection: reach the missing modules from src/lib/tests.mach" >&2
-exit "$status"
+
+def declared_tests():
+    """every declaration under src by its qualified name, with whether a `$if` holds it"""
+    found = {}
+    for directory, _, names in os.walk("src"):
+        for name in names:
+            if not name.endswith(".mach"):
+                continue
+            path = os.path.join(directory, name)
+            module = "crypto." + os.path.relpath(path, "src").removesuffix(".mach").replace(os.sep, ".")
+            with open(path) as source:
+                for line in source:
+                    if match := TEST.match(line):
+                        found[f"{module}#{match[2]}"] = bool(match[1])
+    return found
+
+
+def collected_tests(mach):
+    """the tests the artifact collects, by target"""
+    command = [mach, "test", ".", "-a", ARTIFACT, "--all", "-p", "debug", "--list", "--report", "json"]
+    listing = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    records = [json.loads(line) for line in listing.stdout.splitlines() if line.startswith("{")]
+    if listing.returncode:
+        errors = [record["message"] for record in records if record.get("severity") == "error"]
+        fail(f"the listing failed: {' '.join(command)}\n" + "\n".join(errors or [listing.stdout]))
+    collected = collections.defaultdict(set)
+    for record in records:
+        if record["record"] == "case":
+            collected[record["target"]].add(record["name"])
+    return collected
+
+
+def main():
+    os.chdir(ROOT)
+    with open("mach.toml", "rb") as text:
+        manifest = tomllib.load(text)
+    patterns = manifest["artifact"][ARTIFACT]["targets"]
+    targets = [name for name in manifest["target"] if any(fnmatch.fnmatch(name, pattern) for pattern in patterns)]
+
+    declared = declared_tests()
+    if not declared:
+        fail("no tests declared under src")
+    collected = collected_tests(sys.argv[1] if len(sys.argv) > 1 else "mach")
+    anywhere = set().union(*collected.values())
+
+    missing = []
+    for target in targets:
+        here = declared.keys() & collected[target]
+        conditional = {name for name in declared.keys() - here if declared[name] and name in anywhere}
+        missing += [f"{target}: {name}" for name in sorted(declared.keys() - here - conditional)]
+        note = f", {len(conditional)} behind a condition for other targets" if conditional else ""
+        print(f"test-selection: {target}: {len(here)} of {len(declared)} collected{note}")
+    if left_out := [name for name in manifest["target"] if name not in targets]:
+        print(f"test-selection: not a target of the {ARTIFACT} artifact: {', '.join(left_out)}")
+    if missing:
+        fail(
+            "declared tests that the artifact does not collect:\n  "
+            + "\n  ".join(missing)
+            + f"\nreach their modules from src/lib/{ARTIFACT}.mach"
+        )
+
+
+if __name__ == "__main__":
+    main()
