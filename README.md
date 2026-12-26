@@ -19,6 +19,7 @@ state machines belong in protocol repositories such as `mach-tls`.
   secret tags.
 - `crypto.hkdf` provides SHA-256 and SHA-384 extract and expand operations.
 - `crypto.pbkdf2` derives keys from passwords with PBKDF2-HMAC-SHA-256.
+- `crypto.drbg.hmac_sha256` expands caller-supplied entropy with HMAC_DRBG.
 - `crypto.aead.aes_gcm` provides AES-128-GCM and AES-256-GCM record protection.
 - `crypto.cipher.aes` provides the AES-128 and AES-256 block cipher under one
   expanded key.
@@ -279,6 +280,31 @@ the file's, so a new design picks its own from current guidance.
 
 The keyed HMAC state, its copies, and every intermediate block are secret-typed
 and explicitly zeroized.
+
+## HMAC-DRBG
+
+`drbg.hmac_sha256.Context` is one HMAC_DRBG with SHA-256, following NIST SP
+800-90A Revision 1, at a security strength of 256 bits. Construct it with
+`empty`, seed it with `init`, call `generate` and `reseed` any number of times,
+and release it with `dnit`, which zeroizes it and is idempotent. It is move-only
+by contract, since two copies give the same output.
+
+The module never acquires entropy and never reseeds by itself. `init` and
+`reseed` take at least 32 bytes of secret entropy from the caller, for instance
+from `crypto.system.entropy`. `init` also takes a public nonce of at least 16
+bytes and an optional public personalization. `reseed` and `generate` take
+optional public additional input. Each input is bounded to `2^32` bytes. For
+prediction resistance, call `reseed` before each `generate` and pass the
+additional input to `reseed` alone.
+
+`generate` takes the requested length, at most 65,536 bytes, apart from the
+secret output, whose capacity must cover it. One seed serves `2^48` requests.
+After that `generate` returns `RESEED_REQUIRED`, an error nothing else returns,
+until `reseed` succeeds. A context that is not active returns `INVALID_STATE`.
+Every refusal leaves the context and the output unchanged.
+
+The key, the chaining value, the working copy each call runs on and every HMAC
+state are secret-typed and explicitly zeroized.
 
 ## AES-GCM
 

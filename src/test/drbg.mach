@@ -1,0 +1,568 @@
+# HMAC_DRBG vectors, limits and lifecycle
+
+use crypto.contracts;
+use drbg: crypto.drbg.hmac_sha256;
+use crypto.hash.sha256;
+use std.runtime;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# one CAVP case, every field in lowercase hex and empty when the file has none
+#
+# the file asks for output twice and gives the second. with prediction
+# resistance each request reseeds first and spends its additional input there
+# ---
+# entropy:           EntropyInput
+# nonce:             Nonce
+# personalization:   PersonalizationString
+# reseed_entropy:    EntropyInputReseed, mixed in before the first request
+# reseed_additional: AdditionalInputReseed
+# additional_1:      AdditionalInput of the first request
+# additional_2:      AdditionalInput of the second request
+# fresh_1:           EntropyInputPR of the first request
+# fresh_2:           EntropyInputPR of the second request
+# output:            ReturnedBits, 128 bytes
+#[testing]
+rec Case {
+    entropy:           str;
+    nonce:             str;
+    personalization:   str;
+    reseed_entropy:    str;
+    reseed_additional: str;
+    additional_1:      str;
+    additional_2:      str;
+    fresh_1:           str;
+    fresh_2:           str;
+    output:            str;
+}
+
+# one request of a computed sequence
+# ---
+# len:    bytes requested
+# output: the bytes in lowercase hex
+#[testing]
+rec Request {
+    len:    usize;
+    output: str;
+}
+
+# public bytes decoded from hex
+# ---
+# bytes: the decoded bytes
+# len:   how many there are
+#[testing]
+rec Decoded {
+    bytes: [32]u8;
+    len:   usize;
+}
+
+#[testing]
+fun nibble(c: u8) u8 {
+    if (c >= 'a') { ret c - 'a' + 10; }
+    ret c - '0';
+}
+
+#[testing]
+fun hex_byte(text: str, i: usize) u8 {
+    ret (nibble(text[i * 2]) << 4) | nibble(text[i * 2 + 1]);
+}
+
+#[testing]
+fun decode(text: str) Decoded {
+    var decoded: Decoded;
+    decoded.len = str_len(text) / 2;
+    var i: usize = 0;
+    for (i < decoded.len) {
+        decoded.bytes[i] = hex_byte(text, i);
+        i                = i + 1;
+    }
+    ret decoded;
+}
+
+#[testing]
+fun view(decoded: *Decoded) contracts.Bytes {
+    ret contracts.Bytes{data: ?decoded.bytes[0], len: decoded.len};
+}
+
+#[testing]
+fun matches(output: *^u8, expected: str, len: usize) bool {
+    var i: usize = 0;
+    for (i < len) {
+        if (output[i]:>u8 != hex_byte(expected, i)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+#[testing]
+fun filled(data: *^u8, value: u8, len: usize) bool {
+    var i: usize = 0;
+    for (i < len) {
+        if (data[i]:>u8 != value) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+#[testing]
+fun same(left: *drbg.Context, right: *drbg.Context) bool {
+    if (left.state != right.state || left.reseed_counter != right.reseed_counter) { ret false; }
+    var i: usize = 0;
+    for (i < 32) {
+        if (left.key[i]:>u8 != right.key[i]:>u8 ||
+            left.value[i]:>u8 != right.value[i]:>u8) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+#[testing]
+fun zero(context: *drbg.Context) bool {
+    ret context.state == drbg.EMPTY && context.reseed_counter == 0 &&
+        filled(?context.key[0], 0, 32) && filled(?context.value[0], 0, 32);
+}
+
+# reseed with 32 bytes of entropy in hex
+#[testing]
+fun reseed_with(context: *drbg.Context, entropy: str, additional: str) bool {
+    var secret: [32]^u8;
+    var i:      usize = 0;
+    for (i < 32) {
+        secret[i] = hex_byte(entropy, i);
+        i         = i + 1;
+    }
+    var extra: Decoded = decode(additional);
+    ret drbg.reseed(context, contracts.SecretBytes{data: ?secret[0], len: 32}, view(?extra)) ==
+        contracts.OK;
+}
+
+# one 128-byte request, reseeding first when there is fresh entropy
+#[testing]
+fun request(context: *drbg.Context, fresh: str, additional: str, output: *^u8) bool {
+    var extra: Decoded = decode(additional);
+    if (str_len(fresh) != 0) {
+        if (!reseed_with(context, fresh, additional)) { ret false; }
+        extra.len = 0;
+    }
+    val result: contracts.Operation = drbg.generate(context, view(?extra), 128,
+        contracts.SecretBuffer{data: output, capacity: 128});
+    ret result.error == contracts.OK && result.written == 128;
+}
+
+#[testing]
+fun holds(c: *Case) bool {
+    var secret: [32]^u8;
+    var i:      usize = 0;
+    for (i < 32) {
+        secret[i] = hex_byte(c.entropy, i);
+        i         = i + 1;
+    }
+    var nonce:           Decoded      = decode(c.nonce);
+    var personalization: Decoded      = decode(c.personalization);
+    var context:         drbg.Context = drbg.empty();
+    if (drbg.init(?context, contracts.SecretBytes{data: ?secret[0], len: 32}, view(?nonce),
+        view(?personalization)) != contracts.OK) { ret false; }
+    if (str_len(c.reseed_entropy) != 0 &&
+        !reseed_with(?context, c.reseed_entropy, c.reseed_additional)) { ret false; }
+
+    var output: [128]^u8;
+    if (!request(?context, c.fresh_1, c.additional_1, ?output[0]) ||
+        !request(?context, c.fresh_2, c.additional_2, ?output[0])) { ret false; }
+    ret matches(?output[0], c.output, 128) && drbg.dnit(?context) == contracts.OK;
+}
+
+# seed a context with generated input, the seed `REQUESTS` starts from
+#[testing]
+fun seeded(context: *drbg.Context) contracts.Error {
+    var entropy:         [48]^u8;
+    var nonce:           [20]u8;
+    var personalization: [70]u8;
+    var i:               usize = 0;
+    for (i < 48) {
+        entropy[i] = (i * 7 + 3)::u8;
+        i          = i + 1;
+    }
+    i = 0;
+    for (i < 20) {
+        nonce[i] = (i * 11 + 5)::u8;
+        i        = i + 1;
+    }
+    i = 0;
+    for (i < 70) {
+        personalization[i] = (i * 13 + 1)::u8;
+        i                  = i + 1;
+    }
+    @context = drbg.empty();
+    ret drbg.init(context, contracts.SecretBytes{data: ?entropy[0], len: 48},
+        contracts.Bytes{data: ?nonce[0], len: 20},
+        contracts.Bytes{data: ?personalization[0], len: 70});
+}
+
+# NIST CAVP drbgtestvectors.zip, HMAC_DRBG.rsp, COUNT 0 of the first [SHA-256]
+# section for each combination of personalization and additional input: four from
+# drbgvectors_no_reseed, four from drbgvectors_pr_false, which reseeds, and four
+# from drbgvectors_pr_true, which has prediction resistance
+#[testing]
+val CAVP: [12]Case = [12]Case{
+    Case{
+        entropy:           "ca851911349384bffe89de1cbdc46e6831e44d34a4fb935ee285dd14b71a7488",
+        nonce:             "659ba96c601dc69fc902940805ec0ca8",
+        personalization:   "",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "",
+        additional_2:      "",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "e528e9abf2dece54d47c7e75e5fe302149f817ea9fb4bee6f4199697d04d5b89d54fbb978a15b5c443c9ec21036d2460b6f73ebad0dc2aba6e624abf07745bc107694bb7547bb0995f70de25d6b29e2d3011bb19d27676c07162c8b5ccde0668961df86803482cb37ed6d5c0bb8d50cf1f50d476aa0458bdaba806f48be9dcb8"
+    },
+    Case{
+        entropy:           "d3cc4d1acf3dde0c4bd2290d262337042dc632948223d3a2eaab87da44295fbd",
+        nonce:             "0109b0e729f457328aa18569a9224921",
+        personalization:   "",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "3c311848183c9a212a26f27f8c6647e40375e466a0857cc39c4e47575d53f1f6",
+        additional_2:      "fcb9abd19ccfbccef88c9c39bfb3dd7b1c12266c9808992e305bc3cff566e4e4",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "9c7b758b212cd0fcecd5daa489821712e3cdea4467b560ef5ddc24ab47749a1f1ffdbbb118f4e62fcfca3371b8fbfc5b0646b83e06bfbbab5fac30ea09ea2bc76f1ea568c9be0444b2cc90517b20ca825f2d0eccd88e7175538b85d90ab390183ca6395535d34473af6b5a5b88f5a59ee7561573337ea819da0dcc3573a22974"
+    },
+    Case{
+        entropy:           "5cacc68165a2e2ee20812f35ec73a79dbf30fd475476ac0c44fc6174cdac2b55",
+        nonce:             "6f885496c1e63af620becd9e71ecb824",
+        personalization:   "e72dd8590d4ed5295515c35ed6199e9d211b8f069b3058caa6670b96ef1208d0",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "",
+        additional_2:      "",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "f1012cf543f94533df27fedfbf58e5b79a3dc517a9c402bdbfc9a0c0f721f9d53faf4aafdc4b8f7a1b580fcaa52338d4bd95f58966a243cdcd3f446ed4bc546d9f607b190dd69954450d16cd0e2d6437067d8b44d19a6af7a7cfa8794e5fbd728e8fb2f2e8db5dd4ff1aa275f35886098e80ff844886060da8b1e7137846b23b"
+    },
+    Case{
+        entropy:           "5d3286bc53a258a53ba781e2c4dcd79a790e43bbe0e89fb3eed39086be34174b",
+        nonce:             "c5422294b7318952ace7055ab7570abf",
+        personalization:   "2dba094d008e150d51c4135bb2f03dcde9cbf3468a12908a1b025c120c985b9d",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "793a7ef8f6f0482beac542bb785c10f8b7b406a4de92667ab168ecc2cf7573c6",
+        additional_2:      "2238cdb4e23d629fe0c2a83dd8d5144ce1a6229ef41dabe2a99ff722e510b530",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "d04678198ae7e1aeb435b45291458ffde0891560748b43330eaf866b5a6385e74c6fa5a5a44bdb284d436e98d244018d6acedcdfa2e9f499d8089e4db86ae89a6ab2d19cb705e2f048f97fb597f04106a1fa6a1416ad3d859118e079a0c319eb95686f4cbcce3b5101c7a0b010ef029c4ef6d06cdfac97efb9773891688c37cf"
+    },
+    Case{
+        entropy:           "06032cd5eed33f39265f49ecb142c511da9aff2af71203bffaf34a9ca5bd9c0d",
+        nonce:             "0e66f71edc43e42a45ad3c6fc6cdc4df",
+        personalization:   "",
+        reseed_entropy:    "01920a4e669ed3a85ae8a33b35a74ad7fb2a6bb4cf395ce00334a9c9a5a5d552",
+        reseed_additional: "",
+        additional_1:      "",
+        additional_2:      "",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "76fc79fe9b50beccc991a11b5635783a83536add03c157fb30645e611c2898bb2b1bc215000209208cd506cb28da2a51bdb03826aaf2bd2335d576d519160842e7158ad0949d1a9ec3e66ea1b1a064b005de914eac2e9d4f2d72a8616a80225422918250ff66a41bd2f864a6a38cc5b6499dc43f7f2bd09e1e0f8f5885935124"
+    },
+    Case{
+        entropy:           "05ac9fc4c62a02e3f90840da5616218c6de5743d66b8e0fbf833759c5928b53d",
+        nonce:             "2b89a17904922ed8f017a63044848545",
+        personalization:   "",
+        reseed_entropy:    "2791126b8b52ee1fd9392a0a13e0083bed4186dc649b739607ac70ec8dcecf9b",
+        reseed_additional: "43bac13bae715092cf7eb280a2e10a962faf7233c41412f69bc74a35a584e54c",
+        additional_1:      "3f2fed4b68d506ecefa21f3f5bb907beb0f17dbc30f6ffbba5e5861408c53a1e",
+        additional_2:      "529030df50f410985fde068df82b935ec23d839cb4b269414c0ede6cffea5b68",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "02ddff5173da2fcffa10215b030d660d61179e61ecc22609b1151a75f1cbcbb4363c3a89299b4b63aca5e581e73c860491010aa35de3337cc6c09ebec8c91a6287586f3a74d9694b462d2720ea2e11bbd02af33adefb4a16e6b370fa0effd57d607547bdcfbb7831f54de7073ad2a7da987a0016a82fa958779a168674b56524"
+    },
+    Case{
+        entropy:           "fa0ee1fe39c7c390aa94159d0de97564342b591777f3e5f6a4ba2aea342ec840",
+        nonce:             "dd0820655cb2ffdb0da9e9310a67c9e5",
+        personalization:   "f2e58fe60a3afc59dad37595415ffd318ccf69d67780f6fa0797dc9aa43e144c",
+        reseed_entropy:    "e0629b6d7975ddfa96a399648740e60f1f9557dc58b3d7415f9ba9d4dbb501f6",
+        reseed_additional: "",
+        additional_1:      "",
+        additional_2:      "",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "f92d4cf99a535b20222a52a68db04c5af6f5ffc7b66a473a37a256bd8d298f9b4aa4af7e8d181e02367903f93bdb744c6c2f3f3472626b40ce9bd6a70e7b8f93992a16a76fab6b5f162568e08ee6c3e804aefd952ddd3acb791c50f2ad69e9a04028a06a9c01d3a62aca2aaf6efe69ed97a016213a2dd642b4886764072d9cbe"
+    },
+    Case{
+        entropy:           "cdb0d9117cc6dbc9ef9dcb06a97579841d72dc18b2d46a1cb61e314012bdf416",
+        nonce:             "d0c0d01d156016d0eb6b7e9c7c3c8da8",
+        personalization:   "6f0fb9eab3f9ea7ab0a719bfa879bf0aaed683307fda0c6d73ce018b6e34faaa",
+        reseed_entropy:    "8ec6f7d5a8e2e88f43986f70b86e050d07c84b931bcf18e601c5a3eee3064c82",
+        reseed_additional: "1ab4ca9014fa98a55938316de8ba5a68c629b0741bdd058c4d70c91cda5099b3",
+        additional_1:      "16e2d0721b58d839a122852abd3bf2c942a31c84d82fca74211871880d7162ff",
+        additional_2:      "53686f042a7b087d5d2eca0d2a96de131f275ed7151189f7ca52deaa78b79fb2",
+        fresh_1:           "",
+        fresh_2:           "",
+        output:            "dda04a2ca7b8147af1548f5d086591ca4fd951a345ce52b3cd49d47e84aa31a183e31fbc42a1ff1d95afec7143c8008c97bc2a9c091df0a763848391f68cb4a366ad89857ac725a53b303ddea767be8dc5f605b1b95f6d24c9f06be65a973a089320b3cc42569dcfd4b92b62a993785b0301b3fc452445656fce22664827b88f"
+    },
+    Case{
+        entropy:           "9969e54b4703ff31785b879a7e5c0eae0d3e309559e9fe96b0676d49d591ea4d",
+        nonce:             "07d20d46d064757d3023cac2376127ab",
+        personalization:   "",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "",
+        additional_2:      "",
+        fresh_1:           "c60f2999100f738c10f74792676a3fc4a262d13721798046e29a295181569f54",
+        fresh_2:           "c11d4524c9071bd3096015fcf7bc24a607f22fa065c937658a2a77a8699089f4",
+        output:            "abc015856094803a938dffd20da94843870ef935b82cfec17706b8f551b8385044235dd44b599f94b39be78dd476e0cf11309c995a7334e0a78b37bc9586235086fa3b637ba91cf8fb65efa22a589c137531aa7b2d4e2607aac27292b01c698e6e01ae679eb87c01a89c7422d4372d6d754ababb4bf896fcb1cd09d692d0283f"
+    },
+    Case{
+        entropy:           "2cad88b2b6a06e703de46185ccb2ddcf5e0ee030995ebdf95cc4fbc38441f17f",
+        nonce:             "32310770e04172c0cf91f6590cce44a4",
+        personalization:   "",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "ef6da5e6530e0d621749ab192e06327e995c3ac0c3963ab8c8cd2df2839ab5df",
+        additional_2:      "44278b31ed853f0a510bd14650ac4b4971d8b426799a43511d016be68dedbb8d",
+        fresh_1:           "448bfbc5ce9e3b9da3e9642daecd994dfe373e75253e8eb585141224eca7ad7b",
+        fresh_2:           "afb57f69799c0b892b3015990e133698d543aa87829ace868e4a5e9525d62357",
+        output:            "4c7dfbe509dc5a3ac26998723c6a44cad20b197fc86117c778d1568ab828923862885e97198f77a1cb45113f5d78726a0f120aec94afc45f57c8dcc1cb092b343480012858ef5bc559f57023442209326ec4a54d91ca3a77dfdf9e75f117cef50e6fd2dc9af6ddce8e6515b4a97357a97b6cd274f68a042fa41bbd7b7261b034"
+    },
+    Case{
+        entropy:           "f7b90c797a4a376cdd9f5c435f5985e77f36ec1df1145a12072cbb2a0da378fc",
+        nonce:             "d95202986d45896e9f4a65f2f353fa35",
+        personalization:   "61535c5c045e784267fd0d85f2861778fa53c8e8586af67cf5c9f21a28ebb656",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "",
+        additional_2:      "",
+        fresh_1:           "130ab64f41a5d49d6a241e0260b4bb8a46a16c6ac9e234c84b5b26cdb518d459",
+        fresh_2:           "f7670e817ac061ac60439be60982492000dc5da8bc6636bdac8b1cab03198dfd",
+        output:            "8df4e349f9ea43cc509ecb2b1124358cda2de1f5cc9315edca63610a413478d68b8bb49c2814c82ce571f6e0a6780fa21c4b570610ee0c04d3edb92124f580f962d741330200c19885ca716502223247b728d66fbbeb7c6cc25cfe9866b1450b346227c7663074c8b15d189f1c6edba172a53c733d67c1c69bd7aca7e62013cd"
+    },
+    Case{
+        entropy:           "4294671d493dc085b5184607d7de2ff2b6aceb734a1b026f6cfee7c5a90f03da",
+        nonce:             "d071544e599235d5eb38b64b551d2a6e",
+        personalization:   "63bc769ae1d95a98bde870e4db7776297041d37c8a5c688d4e024b78d83f4d78",
+        reseed_entropy:    "",
+        reseed_additional: "",
+        additional_1:      "28848becd3f47696f124f4b14853a456156f69be583a7d4682cff8d44b39e1d3",
+        additional_2:      "8bfce0b7132661c3cd78175d83926f643e36f7608eec2c5dac3ddcbacc8c2182",
+        fresh_1:           "db9b4790b62336fbb9a684b82947065393eeef8f57bd2477141ad17e776dac34",
+        fresh_2:           "4a9abe80f6f522f29878bedf8245b27940a76471006fb4a4110beb4decb6c341",
+        output:            "e580dc969194b2b18a97478aef9d1a72390aff14562747bf080d741527a6655ce7fc135325b457483a9f9c70f91165a811cf4524b50d51199a0df3bd60d12abac27d0bf6618e6b114e05420352e23f3603dfe8a225dc19b3d1fff1dc245dc6b1df24c741744bec3f9437dbbf222df84881a457a589e7815ef132f686b760f012"
+    }
+};
+
+test hmac_drbg__nist_cavp_sha_256_vectors {
+    var n: usize = 0;
+    for (n < 12) {
+        var c: Case = CAVP[n];
+        if (!holds(?c)) { ret 1 + n::i32; }
+        n = n + 1;
+    }
+    ret 0;
+}
+
+# successive requests of one context seeded by `seeded`, the i-th with the first
+# i * 17 bytes of additional input, where byte j is j * 5 + 9. output computed
+# with a Python hmac model of SP 800-90A 10.1.2 that also reproduces every
+# SHA-256 case of the CAVP files
+#[testing]
+val REQUESTS: [8]Request = [8]Request{
+    Request{len: 1, output: "fd"},
+    Request{len: 31, output: "da6c4052f1a8945dd6da67f8b366c8728a400433064c48fca99daecaf9f630"},
+    Request{len: 32, output: "a8ee703481a79c2b6f13178bf39789dab186aca99c4d90f47675b89b27dabbe6"},
+    Request{len: 33, output: "3b674b5aabed1df36279bc7bb739314567d56aa07108d05f08b4eb2c23e9f1a076"},
+    Request{len: 64, output: "3c8a9db71ae3a62be326bc5c5997a30b6b792bc879f5a1860f336e2103a08ae311af424befac921432153247097d1b0e380e6b946ddf4a2e2cb7447a7d0fd205"},
+    Request{len: 65, output: "8c0729e678adac447f132b269315d2af9c2e76ad2fb37c49a4f771bc2e14b3f070c223f921e20dd57207649e3b6e583922c1cd26317fd1c3712967e93d612b18bd"},
+    Request{len: 0, output: ""},
+    Request{len: 100, output: "5550d0b2c2d1eecf50d52142a22de10532aef964647211055d9ac8fc4d439d9ccd37b4e53897941a6de43ef14507bdd924b839d34a6509e006ad7f89d1a7ba38afb272f7fb98db4a4440eb60a2723593a500e0f30c07eb2d411e56924b9c0b695b2f5066"}
+};
+# after `REQUESTS`, a reseed with 32 bytes of the same entropy and 3 of the same
+# additional input, then the longest request. the SHA-256 of its output, from the
+# same model
+#[testing]
+val LONGEST: str = "007b01f4ff0c0276af824f9b4a3a14feed52daff86841d0b918ab873e14b1e87";
+#[testing]
+var longest: [65536]^u8;
+
+test hmac_drbg__independent_request_lengths_and_the_longest_request {
+    var context: drbg.Context = drbg.empty();
+    if (seeded(?context) != contracts.OK) { ret 1; }
+    var additional: [119]u8;
+    var i:          usize = 0;
+    for (i < 119) {
+        additional[i] = (i * 5 + 9)::u8;
+        i             = i + 1;
+    }
+
+    var n: usize = 0;
+    for (n < 8) {
+        val len:    usize = REQUESTS[n].len;
+        var output: [101]^u8;
+        i = 0;
+        for (i < 101) {
+            output[i] = 0xA5;
+            i         = i + 1;
+        }
+        val result: contracts.Operation = drbg.generate(?context,
+            contracts.Bytes{data: ?additional[0], len: n * 17}, len,
+            contracts.SecretBuffer{data: ?output[0], capacity: 101});
+        if (result.error != contracts.OK || result.written != len ||
+            !matches(?output[0], REQUESTS[n].output, len) ||
+            !filled(?output[len], 0xA5, 101 - len)) { ret 10 + n::i32; }
+        n = n + 1;
+    }
+
+    var entropy: [32]^u8;
+    i = 0;
+    for (i < 32) {
+        entropy[i] = (i * 7 + 3)::u8;
+        i          = i + 1;
+    }
+    if (drbg.reseed(?context, contracts.SecretBytes{data: ?entropy[0], len: 32},
+        contracts.Bytes{data: ?additional[0], len: 3}) != contracts.OK) { ret 2; }
+    val result: contracts.Operation = drbg.generate(?context, contracts.Bytes{data: nil, len: 0},
+        drbg.MAX_REQUEST_SIZE, contracts.SecretBuffer{data: ?longest[0], capacity: 65536});
+    if (result.error != contracts.OK || result.written != 65536) { ret 3; }
+    var state:  sha256.SecretState = sha256.secret_init();
+    var digest: [32]^u8;
+    sha256.update_secret(?state, ?longest[0], 65536);
+    sha256.final_secret(?state, ?digest[0]);
+    if (!matches(?digest[0], LONGEST, 32)) { ret 4; }
+    ret 0;
+}
+
+test hmac_drbg__refusals_leave_the_context_and_output_unchanged {
+    var entropy: [32]^u8;
+    var nonce:   [16]u8;
+    var output:  [64]^u8;
+    var i:       usize = 0;
+    for (i < 32) {
+        entropy[i] = i::u8;
+        i          = i + 1;
+    }
+    i = 0;
+    for (i < 64) {
+        output[i] = 0xA5;
+        i         = i + 1;
+    }
+    val seed:  contracts.SecretBytes  = contracts.SecretBytes{data: ?entropy[0], len: 32};
+    val fresh: contracts.Bytes        = contracts.Bytes{data: ?nonce[0], len: 16};
+    val none:  contracts.Bytes        = contracts.Bytes{data: nil, len: 0};
+    val bad:   contracts.Bytes        = contracts.Bytes{data: nil, len: 16};
+    val into:  contracts.SecretBuffer = contracts.SecretBuffer{data: ?output[0], capacity: 64};
+
+    # an empty context generates and reseeds nothing, and a refused init leaves
+    # it empty
+    var context: drbg.Context = drbg.empty();
+    if (drbg.generate(?context, none, 32, into).error != contracts.INVALID_STATE ||
+        drbg.reseed(?context, seed, none) != contracts.INVALID_STATE) { ret 1; }
+    if (drbg.init(?context, contracts.SecretBytes{data: ?entropy[0], len: 31}, fresh,
+        none) != contracts.INVALID_INPUT ||
+        drbg.init(?context, contracts.SecretBytes{data: nil, len: 32}, fresh,
+        none) != contracts.INVALID_INPUT ||
+        drbg.init(?context, seed, contracts.Bytes{data: ?nonce[0], len: 15},
+        none) != contracts.INVALID_INPUT ||
+        drbg.init(?context, seed, bad, none) != contracts.INVALID_INPUT ||
+        drbg.init(?context, seed, fresh, bad) != contracts.INVALID_INPUT ||
+        !zero(?context)) { ret 2; }
+
+    if (drbg.init(?context, seed, fresh, none) != contracts.OK) { ret 3; }
+    var before: drbg.Context = context;
+    if (drbg.init(?context, seed, fresh, none) != contracts.INVALID_STATE) { ret 4; }
+    if (drbg.reseed(?context, contracts.SecretBytes{data: ?entropy[0], len: 31},
+        none) != contracts.INVALID_INPUT ||
+        drbg.reseed(?context, contracts.SecretBytes{data: nil, len: 32},
+        none) != contracts.INVALID_INPUT ||
+        drbg.reseed(?context, seed, bad) != contracts.INVALID_INPUT) { ret 5; }
+
+    # one byte past the request limit, a short output and nil pointers
+    var result: contracts.Operation = drbg.generate(?context, none, 65537,
+        contracts.SecretBuffer{data: ?longest[0], capacity: 65537});
+    if (result.error != contracts.INVALID_INPUT || result.written != 0) { ret 6; }
+    result = drbg.generate(?context, none, 65, into);
+    if (result.error != contracts.OUTPUT_TOO_SMALL || result.written != 0) { ret 7; }
+    result = drbg.generate(?context, none, 32, contracts.SecretBuffer{data: nil, capacity: 32});
+    if (result.error != contracts.INVALID_INPUT || result.written != 0) { ret 8; }
+    result = drbg.generate(?context, bad, 32, into);
+    if (result.error != contracts.INVALID_INPUT || result.written != 0) { ret 9; }
+
+    # a length past this limit fits only in a 64-bit usize
+    $if ($mach.build.pointer_width == 8) {
+        val past: usize = 0x100000001;
+        if (drbg.reseed(?context, contracts.SecretBytes{data: ?entropy[0], len: past},
+            none) != contracts.INVALID_INPUT ||
+            drbg.reseed(?context, seed,
+            contracts.Bytes{data: ?nonce[0], len: past}) != contracts.INVALID_INPUT ||
+            drbg.generate(?context, contracts.Bytes{data: ?nonce[0], len: past}, 32,
+            into).error != contracts.INVALID_INPUT) { ret 10; }
+        var other: drbg.Context = drbg.empty();
+        if (drbg.init(?other, contracts.SecretBytes{data: ?entropy[0], len: past}, fresh,
+            none) != contracts.INVALID_INPUT ||
+            drbg.init(?other, seed, contracts.Bytes{data: ?nonce[0], len: past},
+            none) != contracts.INVALID_INPUT ||
+            drbg.init(?other, seed, fresh,
+            contracts.Bytes{data: ?nonce[0], len: past}) != contracts.INVALID_INPUT ||
+            !zero(?other)) { ret 11; }
+    }
+    if (!same(?context, ?before) || !filled(?output[0], 0xA5, 64)) { ret 12; }
+
+    # nil contexts
+    if (drbg.init(nil, seed, fresh, none) != contracts.INVALID_INPUT ||
+        drbg.reseed(nil, seed, none) != contracts.INVALID_INPUT ||
+        drbg.generate(nil, none, 32, into).error != contracts.INVALID_INPUT ||
+        drbg.dnit(nil) != contracts.INVALID_INPUT) { ret 13; }
+    ret 0;
+}
+
+# SP 800-90A Rev. 1 table 2 allows 2^48 requests for a seed, so the request that
+# finds the counter at 2^48 is the last one served
+test hmac_drbg__an_exhausted_context_requires_a_reseed {
+    var context: drbg.Context = drbg.empty();
+    var output:  [32]^u8;
+    if (seeded(?context) != contracts.OK) { ret 1; }
+    val none: contracts.Bytes        = contracts.Bytes{data: nil, len: 0};
+    val into: contracts.SecretBuffer = contracts.SecretBuffer{data: ?output[0], capacity: 32};
+    context.reseed_counter = 0x1000000000000;
+    if (drbg.generate(?context, none, 32, into).error != contracts.OK) { ret 2; }
+
+    var before: drbg.Context = context;
+    var i:      usize        = 0;
+    for (i < 32) {
+        output[i] = 0xA5;
+        i         = i + 1;
+    }
+    val result: contracts.Operation = drbg.generate(?context, none, 32, into);
+    if (result.error != contracts.RESEED_REQUIRED || result.written != 0 ||
+        !filled(?output[0], 0xA5, 32) || !same(?context, ?before)) { ret 3; }
+    if (drbg.generate(?context, none, 0, into).error != contracts.RESEED_REQUIRED) { ret 4; }
+
+    var entropy: [32]^u8;
+    i = 0;
+    for (i < 32) {
+        entropy[i] = (i * 3)::u8;
+        i          = i + 1;
+    }
+    if (drbg.reseed(?context, contracts.SecretBytes{data: ?entropy[0], len: 32},
+        none) != contracts.OK || context.reseed_counter != 1 ||
+        drbg.generate(?context, none, 32, into).error != contracts.OK ||
+        context.reseed_counter != 2 || filled(?output[0], 0xA5, 32)) { ret 5; }
+    ret 0;
+}
+
+test hmac_drbg__dnit_wipes_the_context_which_can_be_seeded_again {
+    var context: drbg.Context = drbg.empty();
+    if (!zero(?context) || seeded(?context) != contracts.OK || zero(?context)) { ret 1; }
+    if (drbg.dnit(?context) != contracts.OK || !zero(?context) ||
+        drbg.dnit(?context) != contracts.OK) { ret 2; }
+    if (seeded(?context) != contracts.OK) { ret 3; }
+
+    # an unknown state is refused, wiped and reported
+    context.state = 7;
+    if (drbg.generate(?context, contracts.Bytes{data: nil, len: 0}, 0,
+        contracts.SecretBuffer{data: nil, capacity: 0}).error != contracts.INVALID_STATE ||
+        drbg.dnit(?context) != contracts.INVALID_STATE || !zero(?context)) { ret 4; }
+    ret 0;
+}

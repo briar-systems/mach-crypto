@@ -1,0 +1,313 @@
+# HMAC_DRBG with SHA-256 (NIST SP 800-90A Rev. 1 section 10.1.2)
+#
+# a Context expands caller-supplied entropy into any amount of secret output at
+# a security strength of 256 bits. this module never acquires entropy and never
+# reseeds by itself: the caller draws entropy, for instance through
+# `crypto.system.entropy`, and decides when to mix more in. the output is only as
+# unpredictable as that entropy.
+#
+# the lifecycle is `empty`, `init`, any number of `generate` and `reseed`, then
+# `dnit`. after 2^48 requests `generate` refuses with `RESEED_REQUIRED` until
+# `reseed`. a caller that wants prediction resistance calls `reseed` before each
+# `generate`, with the additional input on `reseed` alone.
+#
+# every refusal leaves the context and the output unchanged. the context is
+# welded, since the key and the chaining value are secret-typed, and `dnit`
+# zeroizes it.
+
+use crypto.contracts;
+use core: crypto.internal.hmac;
+use std.crypto.ct;
+use std.types.bool.bool;
+use std.types.size.usize;
+
+# the least entropy `init` and `reseed` accept, the 256-bit security strength
+pub val MIN_ENTROPY_SIZE: usize = 32;
+# the shortest nonce, half the security strength
+pub val MIN_NONCE_SIZE: usize = 16;
+# the most output one `generate` call gives, 2^19 bits
+pub val MAX_REQUEST_SIZE: usize = 65536;
+# the longest entropy, nonce, personalization or additional input, 2^35 bits. it
+# needs a u64 on a 32-bit target
+pub val MAX_INPUT_SIZE: u64 = 0x1_0000_0000;
+# the `generate` calls one seed serves
+pub val RESEED_INTERVAL: u64 = 0x1_0000_0000_0000;
+
+# the hmac output, and so the length of the key and the chaining value
+val HASH_SIZE: usize = 32;
+
+pub def State: u8;
+
+pub val EMPTY:  State = 0;
+pub val ACTIVE: State = 1;
+
+# one generator
+#
+# callers treat the record as opaque, construct it with `empty`, and never copy
+# it directly: two copies give the same output.
+# ---
+# key:            the hmac key, K in the specification
+# value:          the chaining value, V in the specification
+# reseed_counter: one more than the requests served since the last seed
+# state:          `EMPTY` or `ACTIVE`
+pub rec Context {
+    key:            [32]^u8;
+    value:          [32]^u8;
+    reseed_counter: u64;
+    state:          State;
+}
+
+# what one update mixes in, the concatenation of its fields. a field of length
+# zero is absent
+# ---
+# entropy: secret seed material
+# first:   public input after the entropy
+# second:  public input after `first`
+rec Provided {
+    entropy: contracts.SecretBytes;
+    first:   contracts.Bytes;
+    second:  contracts.Bytes;
+}
+
+fun failed(error: contracts.Error) contracts.Operation {
+    ret contracts.Operation{error: error, written: 0};
+}
+
+# whether an input is readable and within the specification's bound
+fun acceptable(input: contracts.Bytes) bool {
+    ret (input.len == 0 || input.data != nil) && input.len::u64 <= MAX_INPUT_SIZE;
+}
+
+# whether seed entropy is readable, long enough and within the bound
+#[constant_time("soft")]
+fun acceptable_entropy(entropy: contracts.SecretBytes) bool {
+    ret entropy.data != nil && entropy.len >= MIN_ENTROPY_SIZE &&
+        entropy.len::u64 <= MAX_INPUT_SIZE;
+}
+
+#[constant_time("soft")]
+fun wipe(context: *Context) {
+    ct.zeroize(?context.key[0], HASH_SIZE);
+    ct.zeroize(?context.value[0], HASH_SIZE);
+    context.reseed_counter = 0;
+    context.state          = EMPTY;
+}
+
+# replace the chaining value with its hmac under a keyed state
+# ---
+# keyed: the keyed state, unchanged
+# value: the 32-byte chaining value, updated in place
+#[constant_time("soft")]
+fun advance(keyed: *core.Context256, value: *^u8) contracts.Error {
+    var mac:   core.Context256;
+    var error: contracts.Error = core.clone256(?mac, keyed);
+    if (error == contracts.OK) { error = core.update256_secret(?mac, value, HASH_SIZE); }
+    if (error == contracts.OK) { error = core.final256(?mac, value); }
+    core.dnit256(?mac);
+    ret error;
+}
+
+# half an update: rekey over the chaining value, a domain byte and the provided
+# data, then advance the chaining value under the new key
+# ---
+# context:  the generator, its key and chaining value replaced
+# domain:   0 for the first half, 1 for the second
+# provided: the data to mix in
+#[constant_time("soft")]
+fun mix(context: *Context, domain: u8, provided: *Provided) contracts.Error {
+    var mac:   core.Context256;
+    var error: contracts.Error = core.init256(?mac,
+        contracts.SecretBytes{data: ?context.key[0], len: HASH_SIZE});
+    if (error == contracts.OK) { error = core.update256_secret(?mac, ?context.value[0], HASH_SIZE); }
+    if (error == contracts.OK) { error = core.update256_public(?mac, ?domain, 1); }
+    if (error == contracts.OK) {
+        error = core.update256_secret(?mac, provided.entropy.data, provided.entropy.len);
+    }
+    if (error == contracts.OK) {
+        error = core.update256_public(?mac, provided.first.data, provided.first.len);
+    }
+    if (error == contracts.OK) {
+        error = core.update256_public(?mac, provided.second.data, provided.second.len);
+    }
+    if (error == contracts.OK) { error = core.final256(?mac, ?context.key[0]); }
+
+    if (error == contracts.OK) {
+        error = core.init256(?mac, contracts.SecretBytes{data: ?context.key[0], len: HASH_SIZE});
+    }
+    if (error == contracts.OK) { error = advance(?mac, ?context.value[0]); }
+    core.dnit256(?mac);
+    ret error;
+}
+
+# HMAC_DRBG_Update, section 10.1.2.2. the second half runs only with data
+#[constant_time("soft")]
+fun update(context: *Context, provided: *Provided) contracts.Error {
+    val error: contracts.Error = mix(context, 0, provided);
+    if (error != contracts.OK) { ret error; }
+    if (provided.entropy.len == 0 && provided.first.len == 0 && provided.second.len == 0) {
+        ret contracts.OK;
+    }
+    ret mix(context, 1, provided);
+}
+
+# fill `len` bytes of output from successive chaining values
+# ---
+# context: the generator, its chaining value advanced
+# output:  receives `len` bytes, wiped on failure
+# len:     bytes to generate, zero included
+#[constant_time("soft")]
+fun fill(context: *Context, output: *^u8, len: usize) contracts.Error {
+    var keyed: core.Context256;
+    var error: contracts.Error = core.init256(?keyed,
+        contracts.SecretBytes{data: ?context.key[0], len: HASH_SIZE});
+    var written: usize = 0;
+    for (error == contracts.OK && written < len) {
+        error = advance(?keyed, ?context.value[0]);
+        if (error == contracts.OK) {
+            var take: usize = len - written;
+            if (take > HASH_SIZE) { take = HASH_SIZE; }
+            var i: usize = 0;
+            for (i < take) {
+                output[written + i] = context.value[i];
+                i                   = i + 1;
+            }
+            written = written + take;
+        }
+    }
+    core.dnit256(?keyed);
+    if (error != contracts.OK) { ct.zeroize(output, written); }
+    ret error;
+}
+
+# an empty context, which refuses use until `init`
+#[constant_time("soft")]
+pub fun empty() Context {
+    var context: Context;
+    wipe(?context);
+    ret context;
+}
+
+# seed an empty context
+#
+# the entropy may be released or overwritten once this returns. a refusal leaves
+# the context empty.
+# ---
+# context:         the empty context to activate
+# entropy:         secret entropy input, at least `MIN_ENTROPY_SIZE` bytes that
+#                  hold at least 256 bits of entropy
+# nonce:           public, at least `MIN_NONCE_SIZE` bytes, never used before
+#                  with the same entropy source
+# personalization: public, sets this generator apart from others, may be empty
+# ret:             `INVALID_STATE` when the context is not empty, `INVALID_INPUT`
+#                  for a nil, short or oversized input
+#[constant_time("soft")]
+pub fun init(context: *Context, entropy: contracts.SecretBytes, nonce: contracts.Bytes,
+    personalization: contracts.Bytes) contracts.Error {
+    if (context == nil)               { ret contracts.INVALID_INPUT; }
+    if (context.state != EMPTY)       { ret contracts.INVALID_STATE; }
+    if (!acceptable_entropy(entropy)) { ret contracts.INVALID_INPUT; }
+    if (!acceptable(nonce) || nonce.len < MIN_NONCE_SIZE || !acceptable(personalization)) {
+        ret contracts.INVALID_INPUT;
+    }
+
+    var next: Context = empty();
+    var i:    usize   = 0;
+    for (i < HASH_SIZE) {
+        next.value[i] = 1;
+        i             = i + 1;
+    }
+    var seed:  Provided        = Provided{entropy: entropy, first: nonce, second: personalization};
+    val error: contracts.Error = update(?next, ?seed);
+    if (error == contracts.OK) {
+        next.reseed_counter = 1;
+        next.state          = ACTIVE;
+        @context            = next;
+    }
+    wipe(?next);
+    ret error;
+}
+
+# mix fresh entropy into an active context and start a new reseed interval
+#
+# allowed at any time, an exhausted context included. a refusal leaves the
+# context unchanged.
+# ---
+# context:    the active context
+# entropy:    secret entropy input, at least `MIN_ENTROPY_SIZE` bytes that hold
+#             at least 256 bits of entropy
+# additional: public additional input, may be empty
+# ret:        `INVALID_STATE` when the context is not active, `INVALID_INPUT` for
+#             a nil, short or oversized input
+#[constant_time("soft")]
+pub fun reseed(context: *Context, entropy: contracts.SecretBytes,
+    additional: contracts.Bytes) contracts.Error {
+    if (context == nil)               { ret contracts.INVALID_INPUT; }
+    if (context.state != ACTIVE)      { ret contracts.INVALID_STATE; }
+    if (!acceptable_entropy(entropy)) { ret contracts.INVALID_INPUT; }
+    if (!acceptable(additional))      { ret contracts.INVALID_INPUT; }
+
+    var next:  Context         = @context;
+    var seed:  Provided        = Provided{entropy: entropy, first: additional};
+    val error: contracts.Error = update(?next, ?seed);
+    if (error == contracts.OK) {
+        next.reseed_counter = 1;
+        @context            = next;
+    }
+    wipe(?next);
+    ret error;
+}
+
+# generate `len` bytes of secret output
+#
+# a refusal changes neither the context nor the output. a zero length is valid,
+# writes nothing and still counts as a request.
+# ---
+# context:    the active context, advanced so its past output stays hidden
+# additional: public additional input, may be empty
+# len:        bytes to generate, at most `MAX_REQUEST_SIZE`
+# output:     receives the bytes, and holds at least `len`
+# ret:        `len` written, or `INVALID_STATE` when the context is not active,
+#             `INVALID_INPUT` for a nil or oversized input or length,
+#             `OUTPUT_TOO_SMALL` for a capacity below `len`, or
+#             `RESEED_REQUIRED` once `RESEED_INTERVAL` requests are served
+#[constant_time("soft")]
+pub fun generate(context: *Context, additional: contracts.Bytes, len: usize,
+    output: contracts.SecretBuffer) contracts.Operation {
+    if (context == nil)                           { ret failed(contracts.INVALID_INPUT); }
+    if (context.state != ACTIVE)                  { ret failed(contracts.INVALID_STATE); }
+    if (!acceptable(additional))                  { ret failed(contracts.INVALID_INPUT); }
+    if (len > MAX_REQUEST_SIZE)                   { ret failed(contracts.INVALID_INPUT); }
+    if (output.capacity < len)                    { ret failed(contracts.OUTPUT_TOO_SMALL); }
+    if (len != 0 && output.data == nil)           { ret failed(contracts.INVALID_INPUT); }
+    if (context.reseed_counter > RESEED_INTERVAL) { ret failed(contracts.RESEED_REQUIRED); }
+
+    var next:  Context         = @context;
+    var input: Provided        = Provided{first: additional};
+    var error: contracts.Error = contracts.OK;
+    if (additional.len != 0)   { error = update(?next, ?input); }
+    if (error == contracts.OK) { error = fill(?next, output.data, len); }
+    if (error == contracts.OK) {
+        # the last update keeps this output hidden from whoever reads the state later
+        error = update(?next, ?input);
+        if (error != contracts.OK) { ct.zeroize(output.data, len); }
+    }
+    if (error == contracts.OK) {
+        next.reseed_counter = next.reseed_counter + 1;
+        @context            = next;
+    }
+    wipe(?next);
+    if (error != contracts.OK) { ret failed(error); }
+    ret contracts.Operation{error: contracts.OK, written: len};
+}
+
+# zeroize the context and return it to empty
+#
+# idempotent. a context in an unknown state is still wiped and reported.
+#[constant_time("soft")]
+pub fun dnit(context: *Context) contracts.Error {
+    if (context == nil) { ret contracts.INVALID_INPUT; }
+    val valid: bool = context.state == EMPTY || context.state == ACTIVE;
+    wipe(context);
+    if (!valid) { ret contracts.INVALID_STATE; }
+    ret contracts.OK;
+}
