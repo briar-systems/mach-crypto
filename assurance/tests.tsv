@@ -7,6 +7,7 @@ official-vector	.	hmac-sha-256,hmac-sha-384	RFC 4231	crypto.test.mac#hmac__rfc_4
 official-vector	.	hkdf-sha-256	RFC 5869	crypto.test.mac#hkdf__rfc_5869_sha_256_case_one
 official-vector	.	aes-128,aes-256	NIST FIPS 197	crypto.test.cipher#aes__fips_197_blocks_through_one_keyed_context
 official-vector	.	aes-128,aes-256	NIST FIPS 197 and SP 800-38A	crypto.internal.aes#aes__fips_197_and_sp_800_38a_blocks_on_every_member_this_host_runs
+official-vector	.	aes-128-cbc,aes-256-cbc	NIST SP 800-38A F.2.1, F.2.2, F.2.5 and F.2.6	crypto.test.cipher#aes_cbc__sp_800_38a_vectors_on_every_member_this_host_runs
 official-vector	.	aes-128-gcm,aes-256-gcm	GCM specification test cases 1-4 and 13-16 and NIST CAVP gcmEncryptExtIV128	crypto.aead.aes_gcm#aes_gcm__gcm_spec_vectors_on_every_aes_and_ghash_member_this_host_runs
 official-vector	.	chacha20-poly1305	RFC 8439	crypto.test.aead#chacha20_poly1305__rfc_8439_aead_vector_seals_and_opens
 official-vector	.	p-256-ecdh	NIST CAVP KAS-ECC	crypto.test.group#p256__nist_cavp_p_256_cdh_count_zero
@@ -36,6 +37,7 @@ differential	.	aes-128-gcm,aes-256-gcm	independent Python cryptography AES-GCM	c
 differential	.	aes-128-gcm,aes-256-gcm	mach-crypto software AES-GCM members	crypto.aead.aes_gcm#aes_gcm__hardware_and_software_members_agree_over_random_keys_nonces_and_records
 differential	.	aes-128-gcm,aes-256-gcm	mach-crypto software GHASH member	crypto.internal.ghash#ghash__hardware_and_software_members_agree_over_random_keys_splits_and_block_boundaries
 differential	.	aes-128,aes-256	mach-crypto software AES member	crypto.internal.aes#aes__hardware_and_software_members_agree_over_random_keys_and_block_counts
+differential	.	aes-128-cbc,aes-256-cbc	independent OpenSSL vectors	crypto.test.cipher#aes_cbc__openssl_message_in_chunks_of_every_size_in_place_and_apart_on_every_member
 differential	.	chacha20-poly1305	independent Python integer arithmetic	crypto.internal.poly1305#poly1305__carry_edges_match_independent_vectors_over_the_padded_layout
 differential	.	x25519	independent X25519 implementation	crypto.test.group#x25519__independent_differential_vector_and_private_output_overlap
 differential	.	rsa-pss-sha256,rsa-pss-sha384	independent OpenSSL vectors	crypto.test.signature#rsa_pss__independent_sha_256_and_sha_384_vectors
@@ -62,6 +64,9 @@ invalid-input	.	hkdf-sha-256,hkdf-sha-384	RFC 5869 and mach-crypto bounded outpu
 invalid-input	.	aes-128-gcm,aes-256-gcm	mach-crypto AEAD contract	crypto.test.aead#aes_gcm__validation_and_capacity_failures_leave_output_unchanged
 invalid-input	.	aes-128-gcm,aes-256-gcm	mach-crypto keyed context contract	crypto.test.aead#aes_gcm__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it
 invalid-input	.	aes-128,aes-256	mach-crypto keyed context contract	crypto.test.cipher#aes__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it
+invalid-input	.	aes-128,aes-256	mach-crypto keyed context contract	crypto.test.cipher#aes__both_block_operations_refuse_bad_state_lengths_pointers_and_capacity
+invalid-input	.	aes-128-cbc,aes-256-cbc	mach-crypto bounded output contract	crypto.test.cipher#aes_cbc__refusals_leave_output_and_the_chaining_value_unchanged
+invalid-input	.	aes-128-cbc,aes-256-cbc	mach-crypto overlap contract	crypto.test.cipher#aes_cbc__in_place_is_the_only_overlap_and_any_other_is_refused_unwritten
 invalid-input	.	chacha20-poly1305	RFC 8439 and mach-crypto AEAD contract	crypto.test.aead#chacha20_poly1305__malformed_and_bounded_failures_do_not_write
 invalid-input	.	p-256-ecdh	SEC 1 and mach-crypto agreement contract	crypto.test.group#p256__invalid_scalars_and_sec1_points_preserve_output
 invalid-input	.	x25519	RFC 7748 and mach-crypto agreement contract	crypto.test.group#x25519__low_order_inputs_reject_without_changing_output
@@ -87,6 +92,7 @@ zeroization	.	sha-256,sha-384	mach-crypto transcript lifecycle contract	crypto.t
 zeroization	.	aes-128-gcm,aes-256-gcm	mach-crypto authenticated release contract	crypto.test.aead#aes_gcm__authentication_failures_clear_output_before_release
 zeroization	.	aes-128-gcm,aes-256-gcm	mach-crypto keyed context contract	crypto.test.aead#aes_gcm__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it
 zeroization	.	aes-128,aes-256	mach-crypto keyed context contract	crypto.test.cipher#aes__the_context_refuses_use_outside_init_and_dnit_which_zeroizes_it
+zeroization	.	aes-128,aes-256,aes-128-cbc,aes-256-cbc	mach-crypto keyed context contract	crypto.internal.aes#aes__a_decryption_schedule_is_derived_apart_from_the_context_and_wiped
 zeroization	.	chacha20-poly1305	mach-crypto authenticated release contract	crypto.test.aead#chacha20_poly1305__authentication_failures_clear_output_before_release
 zeroization	.	key-containers	mach-crypto secret ownership contract	crypto.test.encoding#keys__pem_round_trips_once_owned_private_der_and_borrowed_public_der
 zeroization	.	key-containers	mach-crypto secret ownership contract	crypto.test.encoding#keys__allocation_and_cleanup_failures_retain_exact_ownership

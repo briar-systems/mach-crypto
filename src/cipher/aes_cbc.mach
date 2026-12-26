@@ -1,0 +1,184 @@
+# aes-128 and aes-256 in cipher block chaining mode, nist sp 800-38a section 6.2
+#
+# `encrypt` and `decrypt` run over a crypto.cipher.aes Context, which the caller
+# keys, may use for any number of messages in both directions, and destroys.
+#
+# cbc hides the plaintext and authenticates nothing. flipping a bit of the iv or
+# of a ciphertext block flips the same bit of the next plaintext block. so
+# authenticate the iv and the ciphertext, with a mac under a key of its own, and
+# check it before decrypting anything. new formats want `crypto.aead` instead,
+# which does both.
+#
+# padding is the caller's, and lengths here are whole blocks. a caller that
+# decrypts unauthenticated ciphertext and lets anyone learn whether the padding
+# was valid, by an error, a log line or the time taken, has built a padding
+# oracle, which decrypts whole messages for whoever can ask it. a mac checked
+# first is the fix, not a uniform error.
+#
+# the chaining value is a 16-byte buffer of the caller's. it holds the iv when a
+# message starts, and each successful call leaves in it the last ciphertext
+# block, which is what the next chunk of the same message needs. so one message
+# may go through any number of calls, and the first takes the iv while the rest
+# take the buffer as it was left.
+#
+# the buffer is secret-typed, unlike the nonce of crypto.aead. the value is
+# public in most formats, but some derive it with the key, and between chunks it
+# is a block of ciphertext out of secret storage. a public iv is copied in as it
+# is, where a public parameter would make both of those declassify. for a new
+# message the iv must be unpredictable to anyone who chooses plaintext, so it
+# comes from a random source, and never from the end of the message before.
+
+use crypto.cipher.aes;
+use crypto.contracts;
+use core: crypto.internal.aes;
+use std.crypto.ct;
+use std.system.capability;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.size.usize;
+
+pub val BLOCK_SIZE: usize = aes.BLOCK_SIZE;
+pub val IV_SIZE:    usize = aes.BLOCK_SIZE;
+
+# the blocks decrypted at a time
+val GROUP_BLOCKS: usize = core.PARALLEL_BLOCKS;
+val GROUP_SIZE:   usize = GROUP_BLOCKS * core.BLOCK_SIZE;
+
+fun failed(error: contracts.Error) contracts.Operation {
+    ret contracts.Operation{error: error, written: 0};
+}
+
+# whether two regions share a byte
+#
+# a secret address is compared and never read as an integer. a region that runs
+# past the end of the address space counts as shared, since none can.
+#[constant_time("soft")]
+fun overlaps(first: *^u8, first_len: usize, second: *^u8, second_len: usize) bool {
+    if (first_len == 0 || second_len == 0) { ret false; }
+    val first_last:  *^u8 = ?first[first_len - 1];
+    val second_last: *^u8 = ?second[second_len - 1];
+    ret first_last < first || second_last < second ||
+        (first <= second_last && second <= first_last);
+}
+
+# why an operation is refused, or OK
+#
+# both directions take the same arguments under the same rules.
+#[constant_time("soft")]
+fun check(context: *aes.Context, chain: contracts.SecretBuffer, input: contracts.SecretBytes,
+    output: contracts.SecretBuffer) contracts.Error {
+    if (context == nil)                                 { ret contracts.INVALID_INPUT; }
+    if (context.state != aes.ACTIVE)                    { ret contracts.INVALID_STATE; }
+    if (chain.capacity != IV_SIZE || chain.data == nil) { ret contracts.INVALID_INPUT; }
+    if (input.len % BLOCK_SIZE != 0)                    { ret contracts.INVALID_INPUT; }
+    if (output.capacity < input.len)                    { ret contracts.OUTPUT_TOO_SMALL; }
+    if (input.len == 0)                                 { ret contracts.OK; }
+    if (input.data == nil || output.data == nil)        { ret contracts.INVALID_INPUT; }
+
+    # in place is the one supported overlap
+    if (input.data != output.data && overlaps(input.data, input.len, output.data, input.len)) {
+        ret contracts.INVALID_INPUT;
+    }
+    if (overlaps(chain.data, IV_SIZE, input.data, input.len) ||
+        overlaps(chain.data, IV_SIZE, output.data, input.len)) { ret contracts.INVALID_INPUT; }
+    ret contracts.OK;
+}
+
+# output = left ^ right over one block, where output may be either of them
+#[constant_time("soft")]
+fun xor_block(output: *^u8, left: *^u8, right: *^u8) {
+    $if (capability.UNALIGNED_ACCESS) {
+        val out: *^u64x2 = output:~*^u64x2;
+        val a:   *^u64x2 = left:~*^u64x2;
+        val b:   *^u64x2 = right:~*^u64x2;
+        @out = @a ^ @b;
+    }
+    $or {
+        var i: usize = 0;
+        for (i < BLOCK_SIZE) {
+            output[i] = left[i] ^ right[i];
+            i         = i + 1;
+        }
+    }
+}
+
+# encrypt whole blocks and advance the chaining value
+#
+# the plaintext is padded already, or is a chunk of a longer message. no blocks
+# is valid and changes nothing. a refusal writes neither output nor chain.
+#
+# output may be the same storage as input. any other overlap between them, or of
+# chain with either, is INVALID_INPUT. output past the input's length is left
+# as it was.
+# ---
+# context: an active context, borrowed for the call
+# chain:   exactly IV_SIZE bytes: the iv, or what the chunk before left there
+# input:   plaintext, a multiple of BLOCK_SIZE long
+# output:  room for as much ciphertext
+# ret:     the bytes written, input's length, or why nothing was
+#[constant_time("soft")]
+pub fun encrypt(context: *aes.Context, chain: contracts.SecretBuffer, input: contracts.SecretBytes,
+    output: contracts.SecretBuffer) contracts.Operation {
+    val refused: contracts.Error = check(context, chain, input, output);
+    if (refused != contracts.OK) { ret failed(refused); }
+
+    # each block waits for the one before, so they go one at a time. the chain is
+    # the only working storage, and it ends as ciphertext, so nothing is left to wipe
+    var offset: usize = 0;
+    for (offset < input.len) {
+        xor_block(chain.data, chain.data, ?input.data[offset]);
+        core.encrypt(?context.cipher, chain.data, chain.data);
+        ct.copy_bytes(?output.data[offset], chain.data, BLOCK_SIZE);
+        offset = offset + BLOCK_SIZE;
+    }
+    ret contracts.Operation{error: contracts.OK, written: input.len};
+}
+
+# decrypt whole blocks and advance the chaining value
+#
+# authenticate the iv and the whole ciphertext first: nothing here detects a
+# changed one, and the module's note on padding applies to what this returns.
+# the contract is encrypt's, with ciphertext in and plaintext out.
+# ---
+# context: an active context, borrowed for the call
+# chain:   exactly IV_SIZE bytes: the iv, or what the chunk before left there
+# input:   ciphertext, a multiple of BLOCK_SIZE long
+# output:  room for as much plaintext, padding included
+# ret:     the bytes written, input's length, or why nothing was
+#[constant_time("soft")]
+pub fun decrypt(context: *aes.Context, chain: contracts.SecretBuffer, input: contracts.SecretBytes,
+    output: contracts.SecretBuffer) contracts.Operation {
+    val refused: contracts.Error = check(context, chain, input, output);
+    if (refused != contracts.OK) { ret failed(refused); }
+    if (input.len == 0)          { ret contracts.Operation{error: contracts.OK, written: 0}; }
+
+    var prepared: core.Inverse;
+    var opened:   [GROUP_SIZE]^u8;
+    var next:     [IV_SIZE]^u8;
+    core.inverse_init(?prepared, ?context.cipher);
+    var offset: usize = 0;
+    for (offset < input.len) {
+        var take: usize = input.len - offset;
+        if (take > GROUP_SIZE) { take = GROUP_SIZE; }
+        val from: *^u8 = ?input.data[offset];
+        val to:   *^u8 = ?output.data[offset];
+        core.decrypt_blocks(?prepared, from, ?opened[0], take / BLOCK_SIZE);
+        ct.copy_bytes(?next[0], ?from[take - BLOCK_SIZE], BLOCK_SIZE);
+
+        # from the last block to the first, so in place each ciphertext block is
+        # read for the plaintext after it before its own plaintext replaces it
+        var at: usize = take - BLOCK_SIZE;
+        for (at > 0) {
+            xor_block(?to[at], ?opened[at], ?from[at - BLOCK_SIZE]);
+            at = at - BLOCK_SIZE;
+        }
+        xor_block(to, ?opened[0], chain.data);
+
+        ct.copy_bytes(chain.data, ?next[0], BLOCK_SIZE);
+        offset = offset + take;
+    }
+    core.inverse_dnit(?prepared);
+    ct.zeroize(?opened[0], GROUP_SIZE);
+    ct.zeroize(?next[0], IV_SIZE);
+    ret contracts.Operation{error: contracts.OK, written: input.len};
+}

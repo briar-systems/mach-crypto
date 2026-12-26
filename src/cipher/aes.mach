@@ -1,11 +1,14 @@
 # the aes-128 and aes-256 block cipher under one expanded key
 #
 # a Context holds the key schedule, expanded once by `init`, and
-# `encrypt_block` runs any number of blocks against it. this is the raw
-# forward cipher, for constructions such as quic header protection that need
-# one block of keystream; record protection belongs to `crypto.aead`. the
-# context is welded, since every key-derived field is secret-typed, and `dnit`
-# zeroizes it.
+# `encrypt_block` and `decrypt_block` run any number of blocks against it. this
+# is the raw cipher, for constructions such as quic header protection that need
+# one block of keystream; record protection belongs to `crypto.aead`, and
+# `crypto.cipher.aes_cbc` chains blocks under the same context. the context is
+# welded, since every key-derived field is secret-typed, and `dnit` zeroizes it.
+#
+# the context is the encryption schedule alone, so a user that never decrypts
+# pays nothing for decryption.
 
 use crypto.contracts;
 use core: crypto.internal.aes;
@@ -55,6 +58,18 @@ pub fun init(context: *Context, key: contracts.SecretBytes) contracts.Error {
     ret contracts.OK;
 }
 
+# why a block operation is refused, or OK
+#[constant_time("soft")]
+fun check_block(context: *Context, input: contracts.SecretBytes,
+    output: contracts.SecretBuffer) contracts.Error {
+    if (context == nil)                               { ret contracts.INVALID_INPUT; }
+    if (context.state != ACTIVE)                      { ret contracts.INVALID_STATE; }
+    if (input.len != BLOCK_SIZE || input.data == nil) { ret contracts.INVALID_INPUT; }
+    if (output.capacity < BLOCK_SIZE)                 { ret contracts.OUTPUT_TOO_SMALL; }
+    if (output.data == nil)                           { ret contracts.INVALID_INPUT; }
+    ret contracts.OK;
+}
+
 # encrypt one 16-byte block
 #
 # input must be exactly one block and output must hold one. they may be the
@@ -62,12 +77,23 @@ pub fun init(context: *Context, key: contracts.SecretBytes) contracts.Error {
 #[constant_time("soft")]
 pub fun encrypt_block(context: *Context, input: contracts.SecretBytes,
     output: contracts.SecretBuffer) contracts.Error {
-    if (context == nil)                               { ret contracts.INVALID_INPUT; }
-    if (context.state != ACTIVE)                      { ret contracts.INVALID_STATE; }
-    if (input.len != BLOCK_SIZE || input.data == nil) { ret contracts.INVALID_INPUT; }
-    if (output.capacity < BLOCK_SIZE)                 { ret contracts.OUTPUT_TOO_SMALL; }
-    if (output.data == nil)                           { ret contracts.INVALID_INPUT; }
+    val refused: contracts.Error = check_block(context, input, output);
+    if (refused != contracts.OK) { ret refused; }
     core.encrypt(?context.cipher, input.data, output.data);
+    ret contracts.OK;
+}
+
+# decrypt one 16-byte block
+#
+# the contract is encrypt_block's. the round keys that decryption needs are
+# derived for the call and wiped before it returns, so a run of blocks costs
+# less through `crypto.cipher.aes_cbc`, which derives them once.
+#[constant_time("soft")]
+pub fun decrypt_block(context: *Context, input: contracts.SecretBytes,
+    output: contracts.SecretBuffer) contracts.Error {
+    val refused: contracts.Error = check_block(context, input, output);
+    if (refused != contracts.OK) { ret refused; }
+    core.decrypt(?context.cipher, input.data, output.data);
     ret contracts.OK;
 }
 

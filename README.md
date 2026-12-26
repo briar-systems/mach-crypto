@@ -20,6 +20,8 @@ state machines belong in protocol repositories such as `mach-tls`.
 - `crypto.aead.aes_gcm` provides AES-128-GCM and AES-256-GCM record protection.
 - `crypto.cipher.aes` provides the AES-128 and AES-256 block cipher under one
   expanded key.
+- `crypto.cipher.aes_cbc` provides AES-128 and AES-256 in CBC mode, for formats
+  that already use it. It authenticates nothing.
 - `crypto.aead.chacha20_poly1305` provides ChaCha20-Poly1305 record protection.
 - `crypto.group.x25519` provides X25519 key agreement.
 - `crypto.group.p256` provides SEC1 P-256 public keys and ECDH.
@@ -304,13 +306,48 @@ white paper.
 
 `cipher.aes.Context` holds one AES-128 or AES-256 key schedule. Construct it
 with `aes.empty()`, expand the key once with `aes.init`, then call
-`aes.encrypt_block` for any number of 16-byte blocks. Input must be exactly
-one block, output must hold one, and they may be the same storage.
-`aes.dnit` zeroizes the schedule. The lifecycle, the `INVALID_STATE` rules and
-the welding are the same as for the AES-GCM context. This is the raw forward
+`aes.encrypt_block` and `aes.decrypt_block` for any number of 16-byte blocks.
+Input must be exactly one block, output must hold one, and they may be the same
+storage. `aes.dnit` zeroizes the schedule. The lifecycle, the `INVALID_STATE`
+rules and the welding are the same as for the AES-GCM context. This is the raw
 cipher for constructions such as QUIC header protection, which derives a
 five-byte mask from one encrypted packet sample. Record protection belongs to
 `crypto.aead`.
+
+The context holds the encryption schedule alone, so a user that only encrypts,
+as GCM and header protection do, pays nothing for decryption. The software
+member decrypts from that schedule, and the hardware member derives its
+decryption round keys for each call and wipes them before it returns.
+
+## AES-CBC
+
+`cipher.aes_cbc.encrypt` and `cipher.aes_cbc.decrypt` run NIST SP 800-38A CBC
+over an `aes.Context` that the caller keys, may use for any number of messages
+in both directions, and destroys.
+
+CBC gives no authentication. Whoever can change a ciphertext can change what it
+decrypts to, so authenticate the IV and the whole ciphertext with a MAC under
+its own key, and check it before decrypting. A caller that decrypts
+unauthenticated ciphertext and reveals whether the padding was valid, by an
+error or by timing, has built a padding oracle, which decrypts whole messages.
+New formats want `crypto.aead`.
+
+Input is secret, a multiple of 16 bytes, and padding stays with the caller.
+Output is caller-owned secret storage with at least input's length of capacity.
+It may be exactly the input's storage. Any other overlap is `INVALID_INPUT`.
+The call returns the bytes written.
+
+The chaining value is a 16-byte secret buffer of the caller's, apart from input
+and output. It holds the IV when a message starts, and each successful call
+leaves the last ciphertext block there, so a message may be split into chunks of
+whole blocks that pass the same buffer on. A new message needs a new,
+unpredictable IV. It is secret-typed because some formats derive the IV with
+the key, and a public one can be copied in as it is.
+
+A refusal changes neither output nor the chaining value. An empty input is
+valid and changes nothing. Temporary blocks and the decryption round keys are
+zeroized before the call returns. Decryption runs 8 blocks at a time on the
+hardware members and 4 on the software one. Encryption is serial by nature.
 
 ## ChaCha20-Poly1305
 
@@ -484,7 +521,7 @@ signatures are explicitly zeroized. `signature.algorithm_status` returns
 
 The repository combines callable primitives with contracts for algorithms that
 are still being built. AES-128-GCM, AES-256-GCM, the AES-128 and AES-256
-block cipher, ChaCha20-Poly1305, X25519,
+block cipher and its CBC mode, ChaCha20-Poly1305, X25519,
 P-256 ECDH, ECDSA P-256 with SHA-256, ECDSA P-384 verification with SHA-384,
 ECDSA verification over P-256, P-384, and P-521 with SHA-256, SHA-384, and SHA-512,
 Ed25519, RSA-PSS and RSA PKCS#1 v1.5 with SHA-256 and SHA-384, and their verification with SHA-512, HMAC-SHA-256,
